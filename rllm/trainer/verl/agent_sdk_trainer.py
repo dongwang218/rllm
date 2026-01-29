@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from functools import reduce
 from pprint import pprint
-
+import traceback
 import numpy as np
 import torch
 from omegaconf import OmegaConf
@@ -112,6 +112,9 @@ class AgentSdkTrainer(RayPPOTrainer):
 
                 # Call parent __init__
                 super().__init__(*args, **kwargs)
+                #stack = "\n".join(traceback.format_stack())
+                #print(f"*************************InstrumentedvLLMHttpServer {stack}")
+
 
         # Monkey-patch vLLMReplica.__init__ to use our instrumented server class
         # The problem is that vLLMReplica.__init__ sets self.server_class = vLLMHttpServer

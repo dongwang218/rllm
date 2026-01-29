@@ -8,9 +8,9 @@ export VLLM_ENGINE_ITERATION_TIMEOUT_S=100000000000
 
 echo "Store path: ${HOME}/rllm-traces.db"
 
-MODEL_PATH=deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B
+MODEL_PATH=/checkpoint/data/dongwang/pretrained-llms/DeepSeek-R1-Distill-Qwen-1.5B
 
-python3 -m examples.sdk.simple_math.train_hendrycks_math \
+python3  train_hendrycks_math.py \
     algorithm.adv_estimator=grpo \
     data.train_batch_size=32 \
     data.val_batch_size=512 \
@@ -52,7 +52,7 @@ python3 -m examples.sdk.simple_math.train_hendrycks_math \
     trainer.critic_warmup=0 \
     trainer.logger=['console','wandb'] \
     trainer.project_name='rllm-agent' \
-    trainer.experiment_name='simple-math-simple-workflow' \
+    trainer.experiment_name='test-simple-math-simple-workflow' \
     trainer.val_before_train=True \
     trainer.n_gpus_per_node=8 \
     trainer.nnodes=1 \

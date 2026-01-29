@@ -8,7 +8,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Optional
-
+import traceback
 import numpy as np
 import torch
 from tqdm import tqdm
@@ -203,6 +203,8 @@ class AgentSdkEngine:
             Exception: If task fails permanently after retry_limit attempts.
         """
         # Use semaphore to control concurrent executions and prevent deadlock
+        #stack = "\n".join(traceback.format_stack())
+        #print(f"task: {task} {stack}")
         async with self.sema:  # agent_queue is now a Semaphore
             func = self.wrapped_agent_run_func
             for retry_attempt in range(1, self.retry_limit + 1):

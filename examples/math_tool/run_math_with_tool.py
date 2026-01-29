@@ -16,7 +16,7 @@ if __name__ == "__main__":
 
     n_parallel_agents = 64
 
-    model_name = "Qwen/Qwen3-4B"
+    model_name = "/datasets/pretrained-llms/Qwen3-4B"
 
     tokenizer = AutoTokenizer.from_pretrained(model_name)
 

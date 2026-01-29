@@ -17,7 +17,7 @@ import sys
 import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "mage", "src"))
 
-from mage.agents.lm_clients.rllm_client import RllmLMClient
+from rllm_client import RllmLMClient
 from mage.arenas.arena import Arena, ArenaConfig
 from mage.envs.common.forkable_env import PZEnvConfig
 
@@ -37,6 +37,7 @@ class MageWorkflow(Workflow):
         agent_collection_cls,
         agent_config_cls,
         sys_prompt_ids: dict[str, str],
+        agent_rollout_engines: dict[str, Any] | None = None,
         **kwargs,
     ):
         """Initialize the MageWorkflow.
@@ -46,6 +47,8 @@ class MageWorkflow(Workflow):
             agent_collection_cls: The mage AgentCollection class.
             agent_config_cls: The mage AgentConfig class.
             sys_prompt_ids: Dict mapping agent names to their system prompt IDs.
+            agent_rollout_engines: Optional dict mapping agent names to specific rollout engines.
+                If None or agent not in dict, uses the default rollout_engine.
             **kwargs: Additional arguments passed to the parent Workflow.
         """
         super().__init__(**kwargs)
@@ -54,33 +57,60 @@ class MageWorkflow(Workflow):
         self.agent_collection_cls = agent_collection_cls
         self.agent_config_cls = agent_config_cls
         self.sys_prompt_ids = sys_prompt_ids
+        self.agent_rollout_engines = agent_rollout_engines or {}
 
         # These will be set during reset
         self._arena = None
         self._lm_clients = {}
 
+    def _get_rollout_engine_for_agent(self, agent_name: str):
+        """Get the appropriate rollout engine for an agent.
+
+        Args:
+            agent_name: Name of the agent.
+
+        Returns:
+            The rollout engine to use for this agent.
+        """
+        return self.agent_rollout_engines.get(agent_name, self.rollout_engine)
+
+    def _create_agent_config_kwargs(self, agent_name: str, sys_prompt_id: str) -> dict:
+        """Create kwargs for agent config creation.
+
+        Override this in subclasses to provide additional agent-specific parameters.
+
+        Args:
+            agent_name: Name of the agent.
+            sys_prompt_id: System prompt ID for the agent.
+
+        Returns:
+            Dict of kwargs to pass to agent_config_cls constructor.
+        """
+        return {
+            "lm_client": self._lm_clients[agent_name],
+            "sys_prompt_id": sys_prompt_id,
+        }
+
     def reset(self, task: dict | None = None, uid: str | None = None):
         """Reset the workflow for a new episode."""
         super().reset(task, uid)
 
-        # Create LM clients for each agent using the rllm RolloutEngine
+        # Create LM clients for each agent using the appropriate rollout engine
         self._lm_clients = {}
         for agent_name in self.sys_prompt_ids.keys():
+            engine = self._get_rollout_engine_for_agent(agent_name)
             self._lm_clients[agent_name] = RllmLMClient(
-                rollout_engine=self.rollout_engine,
+                rollout_engine=engine,
                 role_name=agent_name,
                 application_id=uid or "",
             )
-            # Ensure model_outputs is reset
             self._lm_clients[agent_name].reset()
 
         # Create agent configs using our RllmLMClient
         agent_configs = {}
         for agent_name, sys_prompt_id in self.sys_prompt_ids.items():
-            agent_configs[agent_name] = self.agent_config_cls(
-                lm_client=self._lm_clients[agent_name],
-                sys_prompt_id=sys_prompt_id,
-            )
+            config_kwargs = self._create_agent_config_kwargs(agent_name, sys_prompt_id)
+            agent_configs[agent_name] = self.agent_config_cls(**config_kwargs)
 
         # Create agent collection
         agents_collection = self.agent_collection_cls(**agent_configs)
@@ -91,6 +121,111 @@ class MageWorkflow(Workflow):
             agents_config=agents_collection,
         )
         self._arena = arena_config.init_arena()
+
+    def _build_trajectories_from_rounds(
+        self, rounds: list, agent_traces: dict, task: dict
+    ) -> dict[str, Trajectory]:
+        """Build trajectories from mage rounds.
+
+        This is the common trajectory building logic shared by all workflows.
+
+        Args:
+            rounds: List of round information from mage result.
+            agent_traces: Agent traces from mage result.
+            task: Task dictionary.
+
+        Returns:
+            Dict mapping agent names to their trajectories.
+        """
+        # Create trajectories for each agent
+        trajectories = {}
+        for agent_name in self.sys_prompt_ids.keys():
+            trajectories[agent_name] = Trajectory(name=agent_name, task=task)
+
+        # Track per-agent step counts
+        agent_step_counts = {name: 0 for name in self.sys_prompt_ids.keys()}
+
+        # Process each round to build trajectories
+        for round_info in rounds:
+            agent_name = round_info["agent"]
+            observation = round_info["raw_observation"]
+            action = round_info["final_action"]
+            env_state = round_info["env_state_before_action"]
+
+            agent_trace = agent_traces.get(agent_name, {})
+            lm_call_history = agent_trace.get("lm_call_history", [])
+
+            agent_step_idx = agent_step_counts[agent_name]
+            if agent_step_idx < len(lm_call_history):
+                lm_call = lm_call_history[agent_step_idx]
+                data = lm_call.get("data", {})
+                response = lm_call.get("response", {})
+
+                chat_completions = data.get("messages", [])
+
+                lm_client = self._lm_clients.get(agent_name)
+                model_output = lm_client.get_model_output(agent_step_idx) if lm_client else None
+
+                if model_output:
+                    action_content = model_output.content
+                    thought = model_output.reasoning or ""
+                else:
+                    model_response = response.get("content", "")
+                    action_content = model_response
+                    thought = ""
+
+                if chat_completions and (not chat_completions[-1].get("role") == "assistant"):
+                    chat_completions = chat_completions + [
+                        {"role": "assistant", "content": action_content, "reasoning": thought}
+                    ]
+
+                step = Step(
+                    chat_completions=chat_completions,
+                    model_response="",
+                    action=action_content,
+                    thought=thought,
+                    model_output=model_output,
+                    observation=observation,
+                    reward=0.0,  # Will be updated later
+                    done=False,
+                    info=env_state.get("info", {}),
+                )
+                trajectories[agent_name].steps.append(step)
+
+            agent_step_counts[agent_name] += 1
+
+        return trajectories
+
+    def _compute_agent_rewards(self, metrics: dict, env_reward: float) -> dict[str, float]:
+        """Compute per-agent rewards from environment reward.
+
+        Override this in subclasses for custom reward structures.
+
+        Args:
+            metrics: Metrics dictionary from mage result.
+            env_reward: The base reward from the environment.
+
+        Returns:
+            Dict mapping agent names to their final rewards.
+        """
+        # Default: all agents get the same reward
+        return {agent_name: env_reward for agent_name in self.sys_prompt_ids.keys()}
+
+    def _get_env_additional_args(self, task: dict) -> dict:
+        """Extract environment additional arguments from task.
+
+        Override this in subclasses for different environment argument formats.
+
+        Args:
+            task: Task dictionary.
+
+        Returns:
+            Dict of additional arguments to pass to the environment.
+        """
+        return {
+            "answer": task.get("ground_truth", ""),
+            "alternatives": task.get("alternatives", []),
+        }
 
     def _convert_mage_result_to_episode(self, mage_result: dict, task: dict, uid: str) -> Episode:
         """Convert mage rollout result to rllm Episode format.
@@ -103,95 +238,27 @@ class MageWorkflow(Workflow):
         Returns:
             Episode: The converted episode with trajectories.
         """
-        # Extract information from mage result
         rounds = mage_result.get("rounds", [])
         agent_traces = mage_result.get("agent_traces", {})
         metrics = mage_result.get("metrics", {})
-        final_reward = metrics.get("reward", 0.0)
+        env_reward = metrics.get("reward", 0.0)
 
-        # Create trajectories for each agent
-        trajectories = {}
-        for agent_name in self.sys_prompt_ids.keys():
-            trajectories[agent_name] = Trajectory(name=agent_name, task=task)
+        # Build trajectories from rounds (common logic)
+        trajectories = self._build_trajectories_from_rounds(rounds, agent_traces, task)
 
-        # Track per-agent step counts to match with lm_call_history and model_outputs
-        agent_step_counts = {name: 0 for name in self.sys_prompt_ids.keys()}
-
-        # Process each round to build trajectories
-        for round_info in rounds:
-            agent_name = round_info["agent"]
-            observation = round_info["raw_observation"]
-            action = round_info["final_action"]
-            env_state = round_info["env_state_before_action"]
-
-            # Get the agent traces for this agent
-            agent_trace = agent_traces.get(agent_name, {})
-            lm_call_history = agent_trace.get("lm_call_history", [])
-
-            # Get the corresponding LM call for this agent's step
-            agent_step_idx = agent_step_counts[agent_name]
-            if agent_step_idx < len(lm_call_history):
-                lm_call = lm_call_history[agent_step_idx]
-                data = lm_call.get("data", {})
-                response = lm_call.get("response", {})
-
-                # Extract chat completions
-                chat_completions = data.get("messages", [])
-
-                # Get the model_output from the lm_client (preserves token IDs and has reasoning separated)
-                lm_client = self._lm_clients.get(agent_name)
-                model_output = lm_client.get_model_output(agent_step_idx) if lm_client else None
-
-                # Extract content and reasoning from model_output
-                if model_output:
-                    # model_output has already separated reasoning from content
-                    model_response = model_output.text  # Full text with <think> tags
-                    action_content = model_output.content  # Just the action part
-                    thought = model_output.reasoning or ""  # Just the reasoning part
-                else:
-                    # Fallback to response content if model_output is not available
-                    model_response = response.get("content", "")
-                    action_content = model_response
-                    thought = ""
-
-                # Add the assistant response to chat_completions if not already present
-                # Use the full text (with reasoning) for chat_completions
-                if chat_completions and (not chat_completions[-1].get("role") == "assistant"):
-                    chat_completions = chat_completions + [{"role": "assistant", "content": action_content, "reasoning": thought}]
-
-                # Create a step with separated thought and action
-                step = Step(
-                    chat_completions=chat_completions,
-                    model_response="",  # Not used when model_output is present
-                    action=action_content,  # Just the action/content
-                    thought=thought,  # Reasoning separated
-                    model_output=model_output,  # Contains prompt_ids and completion_ids
-                    observation=observation,
-                    reward=0.0,  # Will be updated below
-                    done=False,
-                    info=env_state.get("info", {}),
-                )
-                trajectories[agent_name].steps.append(step)
-
-            # Increment per-agent step count
-            agent_step_counts[agent_name] += 1
-
-        # Check if there's an env_final_state in the last round
+        # Determine termination reason
         if rounds:
             last_round = rounds[-1]
             if "env_final_state" in last_round:
                 final_state = last_round["env_final_state"]
-                final_reward = final_state.get("reward", final_reward)
+                env_reward = final_state.get("reward", env_reward)
                 termination = final_state.get("termination", False)
                 truncation = final_state.get("truncation", False)
                 final_info = final_state.get("info", {})
 
-                # Determine termination reason
                 if termination:
                     reason = final_info.get("reason", "")
-                    if "guessed correctly" in reason:
-                        termination_reason = TerminationReason.ENV_DONE
-                    elif "leaked" in reason:
+                    if "guessed correctly" in reason or "leaked" in reason:
                         termination_reason = TerminationReason.ENV_DONE
                     else:
                         termination_reason = TerminationReason.ENV_DONE
@@ -204,12 +271,16 @@ class MageWorkflow(Workflow):
         else:
             termination_reason = TerminationReason.UNKNOWN
 
-        # Assign rewards to the last step of each agent and to the trajectory
-        for traj in trajectories.values():
+        # Compute per-agent rewards (customizable)
+        agent_rewards = self._compute_agent_rewards(metrics, env_reward)
+
+        # Assign rewards to trajectories
+        for agent_name, traj in trajectories.items():
+            agent_reward = agent_rewards.get(agent_name, 0.0)
             if traj.steps:
-                traj.steps[-1].reward = final_reward
+                traj.steps[-1].reward = agent_reward
                 traj.steps[-1].done = True
-            traj.reward = final_reward
+            traj.reward = agent_reward
 
         # Build the episode
         episode = Episode(
@@ -221,7 +292,7 @@ class MageWorkflow(Workflow):
         )
 
         # Set is_correct based on reward
-        episode.is_correct = final_reward > 0
+        episode.is_correct = env_reward > 0
 
         return episode
 
@@ -238,13 +309,10 @@ class MageWorkflow(Workflow):
         """
         self.reset(task=task, uid=uid)
 
-        # Extract environment arguments from task
-        env_additional_args = {
-            "answer": task.get("ground_truth", ""),
-            "alternatives": task.get("alternatives", []),
-        }
+        # Extract environment arguments from task (customizable)
+        env_additional_args = self._get_env_additional_args(task)
 
-        # Run the mage Arena rollout (this reuses all existing mage infrastructure)
+        # Run the mage Arena rollout
         mage_results = await self._arena.multiagent_rollout(
             env_additional_args=env_additional_args,
             expand_size=1,
@@ -252,7 +320,7 @@ class MageWorkflow(Workflow):
         )
 
         # Convert the mage result to rllm Episode format
-        mage_result = mage_results[0]  # expand_size is always 1
+        mage_result = mage_results[0]
         episode = self._convert_mage_result_to_episode(mage_result, task, uid)
 
         return episode
@@ -285,3 +353,163 @@ class TextPictionaryMageWorkflow(MageWorkflow):
             },
             **kwargs,
         )
+
+
+class DecryptoMageWorkflow(MageWorkflow):
+    """Workflow specifically for Decrypto game.
+
+    Decrypto has 3 agents:
+    - encoder: Creates hints for the secret code (team with decoder)
+    - decoder: Guesses the code based on hints (team with encoder)
+    - interceptor: Tries to guess the code (opposing team)
+
+    Rewards:
+    - encoder and decoder: win = 1, lose = 0
+    - interceptor: win = 1 (when encoder/decoder lose), lose = 0
+
+    This workflow supports:
+    - Separate rollout engines for different agents
+    - Fixed interceptor using an external OpenAI-compatible endpoint (not trained)
+    """
+
+    def __init__(
+        self,
+        max_turns: int = 5,
+        prompt_library: str = "decrypto.json",
+        interceptor_rollout_engine=None,
+        fixed_interceptor_endpoint: str | None = None,
+        fixed_interceptor_model: str | None = None,
+        fixed_interceptor_api_key: str = "EMPTY",
+        fixed_interceptor_temperature: float = 0.6,
+        fixed_interceptor_top_p: float = 0.95,
+        train_interceptor: bool = True,
+        **kwargs,
+    ):
+        """Initialize DecryptoMageWorkflow.
+
+        Args:
+            max_turns: Maximum number of turns in the game (default 5).
+            prompt_library: Name of the prompt library file for decrypto.
+            interceptor_rollout_engine: Optional separate rollout engine for the
+                interceptor agent. If None, uses the same engine as encoder/decoder.
+            fixed_interceptor_endpoint: If set, use a fixed OpenAI-compatible endpoint
+                for the interceptor instead of the rollout engine. This means the
+                interceptor will NOT be trained. Example: "http://localhost:8000/v1"
+            fixed_interceptor_model: Model name/path for the fixed interceptor endpoint.
+                Required if fixed_interceptor_endpoint is set.
+            fixed_interceptor_api_key: API key for the fixed interceptor endpoint.
+            fixed_interceptor_temperature: Temperature for the fixed interceptor.
+            fixed_interceptor_top_p: Top-p for the fixed interceptor.
+            train_interceptor: Whether to include interceptor in training trajectories.
+                Set to False when using a fixed interceptor to exclude it from training.
+            **kwargs: Additional arguments passed to parent.
+        """
+        from mage.envs.decrypto_v0 import raw_env
+        from mage.agents.decrypto_agent import AgentCollection, AgentConfig
+        from mage.envs.common.forkable_env import PZEnvConfig
+
+        self.prompt_library = prompt_library
+        self.turn_prompt_ids = {
+            "encoder": "decrypto_encoder_turn_v0",
+            "decoder": "decrypto_decoder_turn_v0",
+            "interceptor": "decrypto_interceptor_turn_v0",
+        }
+
+        self.train_interceptor = train_interceptor
+
+        # Build agent_rollout_engines dict for parent class
+        agent_rollout_engines = {}
+        if interceptor_rollout_engine is not None:
+            agent_rollout_engines["interceptor"] = interceptor_rollout_engine
+        elif fixed_interceptor_endpoint is not None:
+            # Create and cache OpenAIEngine for fixed interceptor
+            from transformers import AutoTokenizer
+            from rllm.engine.rollout.openai_engine import OpenAIEngine
+
+            tokenizer = AutoTokenizer.from_pretrained(fixed_interceptor_model)
+            fixed_engine = OpenAIEngine(
+                model=fixed_interceptor_model,
+                tokenizer=tokenizer,
+                base_url=fixed_interceptor_endpoint,
+                api_key=fixed_interceptor_api_key,
+                sampling_params={
+                    "temperature": fixed_interceptor_temperature,
+                    "top_p": fixed_interceptor_top_p,
+                },
+            )
+            agent_rollout_engines["interceptor"] = fixed_engine
+            print(f"[DecryptoMageWorkflow] Created fixed OpenAIEngine for interceptor: {fixed_interceptor_endpoint}")
+
+        env_config = PZEnvConfig(
+            cls_or_func=raw_env,
+            max_turns=max_turns,
+        )
+
+        super().__init__(
+            env_config=env_config,
+            agent_collection_cls=AgentCollection,
+            agent_config_cls=AgentConfig,
+            sys_prompt_ids={
+                "encoder": "decrypto_encoder_zero_shot_v0",
+                "decoder": "decrypto_decoder_v0",
+                "interceptor": "decrypto_interceptor_v0",
+            },
+            agent_rollout_engines=agent_rollout_engines,
+            **kwargs,
+        )
+
+    def _create_agent_config_kwargs(self, agent_name: str, sys_prompt_id: str) -> dict:
+        """Override to add decrypto-specific agent config parameters."""
+        kwargs = super()._create_agent_config_kwargs(agent_name, sys_prompt_id)
+        kwargs.update({
+            "prompt_library": self.prompt_library,
+            "turn_prompt_id": self.turn_prompt_ids[agent_name],
+        })
+        return kwargs
+
+    def _get_env_additional_args(self, task: dict) -> dict:
+        """Override to use keywords format for decrypto."""
+        return {
+            "keywords": task.get("keywords", []),
+        }
+
+    def _compute_agent_rewards(self, metrics: dict, env_reward: float) -> dict[str, float]:
+        """Override to implement team-based rewards.
+
+        Encoder/decoder share rewards, interceptor gets opposite.
+        Win = +1, Tie = 0, Lose = -1.
+        """
+        if env_reward > 0:
+            # Encoder/decoder won
+            return {
+                "encoder": 1.0,
+                "decoder": 1.0,
+                "interceptor": -1.0,
+            }
+        elif env_reward < 0:
+            # Interceptor won
+            return {
+                "encoder": -1.0,
+                "decoder": -1.0,
+                "interceptor": 1.0,
+            }
+        else:
+            # Tie/draw
+            return {
+                "encoder": 0.0,
+                "decoder": 0.0,
+                "interceptor": 0.0,
+            }
+
+    def _build_trajectories_from_rounds(
+        self, rounds: list, agent_traces: dict, task: dict
+    ) -> dict[str, Trajectory]:
+        """Override to exclude interceptor from training trajectories when not training it."""
+        # Build all trajectories using parent method
+        trajectories = super()._build_trajectories_from_rounds(rounds, agent_traces, task)
+
+        # Remove interceptor trajectory if not training it
+        if not self.train_interceptor and "interceptor" in trajectories:
+            del trajectories["interceptor"]
+
+        return trajectories

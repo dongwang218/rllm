@@ -1,5 +1,11 @@
 set -x
 
+# Get the directory where this script is located
+SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
+
+# Add mage_workflow.py location and mage/src to PYTHONPATH for Ray workers
+export PYTHONPATH="${SCRIPT_DIR}/..:${SCRIPT_DIR}/../mage/src:${PYTHONPATH}"
+
 export VLLM_ATTENTION_BACKEND=FLASH_ATTN
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:False"
 export VLLM_USE_V1=1

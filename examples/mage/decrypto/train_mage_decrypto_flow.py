@@ -39,9 +39,9 @@ FIXED_INTERCEPTOR_CONFIG = {
     "api_key": "EMPTY",
     "temperature": 1.0,
     "top_p": 1.0,
-    "max_prompt_length": 10240,
-    "max_response_length": 3072,
-    "api_retries": 5,
+    "max_prompt_length": 16400,
+    "max_response_length": 8192,
+    "api_retries": 8,
 }
 # ============================================================================
 

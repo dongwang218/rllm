@@ -18,8 +18,8 @@ export WANDB_ENTITY=sage-mwm
 
 python3 train_mage_decrypto_flow.py \
     data.train_batch_size=32 \
-    data.max_prompt_length=10240 \
-    data.max_response_length=3072 \
+    data.max_prompt_length=16400 \
+    data.max_response_length=8192 \
     actor_rollout_ref.model.path=/datasets/pretrained-llms/Qwen3-4B-Instruct-2507 \
     actor_rollout_ref.actor.optim.lr=1e-6 \
     actor_rollout_ref.model.use_remove_padding=True \
@@ -67,7 +67,7 @@ python3 train_mage_decrypto_flow.py \
     trainer.val_before_train=True \
     trainer.n_gpus_per_node=8 \
     trainer.nnodes=1 \
-    trainer.save_freq=50 \
+    trainer.save_freq=10 \
     trainer.test_freq=10 \
     trainer.default_hdfs_dir=null \
     trainer.total_epochs=100 \

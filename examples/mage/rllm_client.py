@@ -111,6 +111,8 @@ class RllmLMClient(LMClient):
         except Exception as e:
             # Store None for failed calls to keep indexing aligned
             self.model_outputs.append(None)
+            # Log the error for debugging
+            print(f"[RllmLMClient] {self.role_name} error: {type(e).__name__}: {e}")
             # Return an error message
             return Message(
                 role=self.role_name,

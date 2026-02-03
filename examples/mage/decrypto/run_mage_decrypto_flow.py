@@ -131,14 +131,14 @@ if __name__ == "__main__":
     max_turns = 5  # Maximum number of turns in the game
 
     # Model configuration for encoder/decoder team
-    encoder_decoder_model = "/datasets/pretrained-llms/Llama-3.1-8B-Instruct"
-    encoder_decoder_base_url = "http://h100-246-049:58821/8B/v1" # "http://localhost:8000/v1"
+    encoder_decoder_model = "/datasets/pretrained-llms/Qwen3-4B-Instruct-2507"
+    encoder_decoder_base_url = "http://h100-006-000:33203/4B/v1"
 
     # Model configuration for interceptor (can be different model/endpoint)
     # Set to None to use the same model as encoder/decoder
     interceptor_model = "/datasets/pretrained-llms/Llama-3.1-8B-Instruct"  # Can be different
     interceptor_base_url = "http://h100-246-049:58821/8B/v1" # "http://localhost:8001/v1"  # Can be different endpoint
-    use_separate_interceptor_engine = True  # Set to False to use same engine for all agents
+    use_separate_interceptor_engine = False  # Set to False to use same engine for all agents
 
     # Create encoder/decoder rollout engine
     encoder_decoder_tokenizer = AutoTokenizer.from_pretrained(encoder_decoder_model)

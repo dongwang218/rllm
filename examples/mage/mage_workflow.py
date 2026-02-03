@@ -377,11 +377,7 @@ class DecryptoMageWorkflow(MageWorkflow):
         max_turns: int = 5,
         prompt_library: str = "decrypto.json",
         interceptor_rollout_engine=None,
-        fixed_interceptor_endpoint: str | None = None,
-        fixed_interceptor_model: str | None = None,
-        fixed_interceptor_api_key: str = "EMPTY",
-        fixed_interceptor_temperature: float = 0.6,
-        fixed_interceptor_top_p: float = 0.95,
+        fixed_interceptor_config: dict | None = None,
         train_interceptor: bool = True,
         **kwargs,
     ):
@@ -392,14 +388,17 @@ class DecryptoMageWorkflow(MageWorkflow):
             prompt_library: Name of the prompt library file for decrypto.
             interceptor_rollout_engine: Optional separate rollout engine for the
                 interceptor agent. If None, uses the same engine as encoder/decoder.
-            fixed_interceptor_endpoint: If set, use a fixed OpenAI-compatible endpoint
-                for the interceptor instead of the rollout engine. This means the
-                interceptor will NOT be trained. Example: "http://localhost:8000/v1"
-            fixed_interceptor_model: Model name/path for the fixed interceptor endpoint.
-                Required if fixed_interceptor_endpoint is set.
-            fixed_interceptor_api_key: API key for the fixed interceptor endpoint.
-            fixed_interceptor_temperature: Temperature for the fixed interceptor.
-            fixed_interceptor_top_p: Top-p for the fixed interceptor.
+            fixed_interceptor_config: Config dict for fixed interceptor endpoint.
+                If set, uses an external OpenAI-compatible endpoint for interceptor
+                (NOT trained). Keys:
+                - endpoint: str, e.g. "http://localhost:8000/v1"
+                - model: str, model name/path
+                - api_key: str, default "EMPTY"
+                - temperature: float, default 0.6
+                - top_p: float, default 0.95
+                - max_prompt_length: int, default 10240
+                - max_response_length: int, default 3072
+                - api_retries: int, default 5
             train_interceptor: Whether to include interceptor in training trajectories.
                 Set to False when using a fixed interceptor to exclude it from training.
             **kwargs: Additional arguments passed to parent.
@@ -417,28 +416,15 @@ class DecryptoMageWorkflow(MageWorkflow):
 
         self.train_interceptor = train_interceptor
 
+        # Store fixed interceptor config for lazy initialization
+        # (OpenAIEngine with AsyncOpenAI client doesn't survive Ray pickling)
+        self._fixed_interceptor_config = fixed_interceptor_config
+
         # Build agent_rollout_engines dict for parent class
         agent_rollout_engines = {}
         if interceptor_rollout_engine is not None:
             agent_rollout_engines["interceptor"] = interceptor_rollout_engine
-        elif fixed_interceptor_endpoint is not None:
-            # Create and cache OpenAIEngine for fixed interceptor
-            from transformers import AutoTokenizer
-            from rllm.engine.rollout.openai_engine import OpenAIEngine
-
-            tokenizer = AutoTokenizer.from_pretrained(fixed_interceptor_model)
-            fixed_engine = OpenAIEngine(
-                model=fixed_interceptor_model,
-                tokenizer=tokenizer,
-                base_url=fixed_interceptor_endpoint,
-                api_key=fixed_interceptor_api_key,
-                sampling_params={
-                    "temperature": fixed_interceptor_temperature,
-                    "top_p": fixed_interceptor_top_p,
-                },
-            )
-            agent_rollout_engines["interceptor"] = fixed_engine
-            print(f"[DecryptoMageWorkflow] Created fixed OpenAIEngine for interceptor: {fixed_interceptor_endpoint}")
+        # Note: fixed interceptor engine is created lazily in _get_rollout_engine_for_agent
 
         env_config = PZEnvConfig(
             cls_or_func=raw_env,
@@ -457,6 +443,40 @@ class DecryptoMageWorkflow(MageWorkflow):
             agent_rollout_engines=agent_rollout_engines,
             **kwargs,
         )
+
+    def _get_rollout_engine_for_agent(self, agent_name: str):
+        """Get the appropriate rollout engine for an agent.
+
+        Overrides parent to lazily create the fixed interceptor engine.
+        This is necessary because OpenAIEngine with AsyncOpenAI client
+        doesn't survive Ray pickling - we must create it fresh in each worker.
+        """
+        # Check if we need to lazily create the fixed interceptor engine
+        if agent_name == "interceptor" and self._fixed_interceptor_config is not None:
+            if "interceptor" not in self.agent_rollout_engines:
+                # Create the engine lazily (first time in this worker)
+                from transformers import AutoTokenizer
+                from rllm.engine.rollout.openai_engine import OpenAIEngine
+
+                config = self._fixed_interceptor_config
+                tokenizer = AutoTokenizer.from_pretrained(config["model"])
+                fixed_engine = OpenAIEngine(
+                    model=config["model"],
+                    tokenizer=tokenizer,
+                    base_url=config["endpoint"],
+                    api_key=config.get("api_key", "EMPTY"),
+                    api_retries=config.get("api_retries", 5),
+                    max_prompt_length=config.get("max_prompt_length", 10240),
+                    max_response_length=config.get("max_response_length", 3072),
+                    sampling_params={
+                        "temperature": config.get("temperature", 0.6),
+                        "top_p": config.get("top_p", 0.95),
+                    },
+                )
+                self.agent_rollout_engines["interceptor"] = fixed_engine
+                print(f"[DecryptoMageWorkflow] Created fixed OpenAIEngine for interceptor: {config['endpoint']}")
+
+        return super()._get_rollout_engine_for_agent(agent_name)
 
     def _create_agent_config_kwargs(self, agent_name: str, sys_prompt_id: str) -> dict:
         """Override to add decrypto-specific agent config parameters."""

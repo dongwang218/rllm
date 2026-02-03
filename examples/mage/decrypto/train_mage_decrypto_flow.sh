@@ -14,20 +14,13 @@ export VLLM_ENGINE_ITERATION_TIMEOUT_S=100000000000
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export WANDB_ENTITY=sage-mwm
 
-# Fixed interceptor configuration
-# The interceptor uses an external OpenAI-compatible endpoint and is NOT trained.
-# Only encoder and decoder will be trained.
-export FIXED_INTERCEPTOR_ENDPOINT="http://h100-246-049:58821/8B/v1"
-export FIXED_INTERCEPTOR_MODEL="/datasets/pretrained-llms/Llama-3.1-8B-Instruct"
-export FIXED_INTERCEPTOR_TEMPERATURE="0.6"
-export FIXED_INTERCEPTOR_TOP_P="0.95"
-# export FIXED_INTERCEPTOR_API_KEY="EMPTY"  # Optional, defaults to EMPTY
+#  matrix --cluster_id mage deploy_applications --action add --applications "[{'model_name': '/datasets/pretrained-llms/Qwen3-4B-Instruct-2507', 'min_replica': 8, 'model_size': 'Qwen3-8B', 'name': '4B', 'use_grpc': 'false', 'ray_resources': {'num_cpus': 1}}]"
 
 python3 train_mage_decrypto_flow.py \
     data.train_batch_size=32 \
     data.max_prompt_length=10240 \
-    data.max_response_length=2048 \
-    actor_rollout_ref.model.path=/datasets/pretrained-llms/Llama-3.1-8B-Instruct \
+    data.max_response_length=3072 \
+    actor_rollout_ref.model.path=/datasets/pretrained-llms/Qwen3-4B-Instruct-2507 \
     actor_rollout_ref.actor.optim.lr=1e-6 \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.actor.loss_agg_mode=seq-mean-token-mean \
@@ -47,14 +40,14 @@ python3 train_mage_decrypto_flow.py \
     actor_rollout_ref.rollout.tensor_model_parallel_size=1 \
     actor_rollout_ref.rollout.name=vllm \
     actor_rollout_ref.rollout.mode="async" \
-    actor_rollout_ref.rollout.enforce_eager=False \
-    actor_rollout_ref.rollout.temperature=0.6 \
-    actor_rollout_ref.rollout.top_p=0.95 \
-    actor_rollout_ref.rollout.gpu_memory_utilization=0.8 \
+    actor_rollout_ref.rollout.enforce_eager=True \
+    actor_rollout_ref.rollout.temperature=1.0 \
+    actor_rollout_ref.rollout.top_p=1.0 \
+    actor_rollout_ref.rollout.gpu_memory_utilization=0.85 \
     actor_rollout_ref.rollout.n=4 \
     actor_rollout_ref.rollout.val_kwargs.n=1 \
-    actor_rollout_ref.rollout.val_kwargs.temperature=0.6 \
-    actor_rollout_ref.rollout.val_kwargs.top_p=0.95 \
+    actor_rollout_ref.rollout.val_kwargs.temperature=1.0 \
+    actor_rollout_ref.rollout.val_kwargs.top_p=1.0 \
     actor_rollout_ref.ref.fsdp_config.param_offload=True \
     algorithm.adv_estimator=grpo \
     rllm.compact_filtering.enable=False \
@@ -69,12 +62,12 @@ python3 train_mage_decrypto_flow.py \
     trainer.critic_warmup=0 \
     trainer.logger=['console','wandb'] \
     trainer.project_name='mage-decrypto' \
-    trainer.experiment_name='decrypto-llama-8b' \
+    trainer.experiment_name='decrypto-qwen3-4b' \
     trainer.default_local_dir=/checkpoint/sage/cerebro/mwm_online_rl/checkpoints \
     trainer.val_before_train=True \
     trainer.n_gpus_per_node=8 \
     trainer.nnodes=1 \
-    trainer.save_freq=100 \
+    trainer.save_freq=50 \
     trainer.test_freq=10 \
     trainer.default_hdfs_dir=null \
     trainer.total_epochs=100 \

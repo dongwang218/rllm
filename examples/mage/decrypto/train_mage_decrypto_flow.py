@@ -33,11 +33,16 @@ from rllm.trainer.agent_trainer import AgentTrainer
 # ============================================================================
 # HARDCODED FIXED INTERCEPTOR CONFIGURATION
 # ============================================================================
-FIXED_INTERCEPTOR_ENDPOINT = "http://h100-246-049:58821/8B/v1"
-FIXED_INTERCEPTOR_MODEL = "/datasets/pretrained-llms/Llama-3.1-8B-Instruct"
-FIXED_INTERCEPTOR_API_KEY = "EMPTY"
-FIXED_INTERCEPTOR_TEMPERATURE = 0.6
-FIXED_INTERCEPTOR_TOP_P = 0.95
+FIXED_INTERCEPTOR_CONFIG = {
+    "endpoint": "http://h100-006-000:33203/4B/v1",
+    "model": "/datasets/pretrained-llms/Qwen3-4B-Instruct-2507",
+    "api_key": "EMPTY",
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "max_prompt_length": 10240,
+    "max_response_length": 3072,
+    "api_retries": 5,
+}
 # ============================================================================
 
 
@@ -52,11 +57,7 @@ class DecryptoWithFixedInterceptorWorkflow(DecryptoMageWorkflow):
 
     def __init__(self, **kwargs):
         super().__init__(
-            fixed_interceptor_endpoint=FIXED_INTERCEPTOR_ENDPOINT,
-            fixed_interceptor_model=FIXED_INTERCEPTOR_MODEL,
-            fixed_interceptor_api_key=FIXED_INTERCEPTOR_API_KEY,
-            fixed_interceptor_temperature=FIXED_INTERCEPTOR_TEMPERATURE,
-            fixed_interceptor_top_p=FIXED_INTERCEPTOR_TOP_P,
+            fixed_interceptor_config=FIXED_INTERCEPTOR_CONFIG,
             train_interceptor=False,
             **kwargs,
         )
@@ -76,10 +77,7 @@ def main(config: DictConfig):
 
     print("=" * 60)
     print("Training Decrypto with FIXED interceptor")
-    print(f"  Interceptor endpoint: {FIXED_INTERCEPTOR_ENDPOINT}")
-    print(f"  Interceptor model: {FIXED_INTERCEPTOR_MODEL}")
-    print(f"  Interceptor temperature: {FIXED_INTERCEPTOR_TEMPERATURE}")
-    print(f"  Interceptor top_p: {FIXED_INTERCEPTOR_TOP_P}")
+    print(f"  Interceptor config: {FIXED_INTERCEPTOR_CONFIG}")
     print("  Only encoder and decoder will be trained.")
     print("=" * 60)
 

@@ -1,22 +1,45 @@
 set -x
 
-# Get the directory where this script is located
-SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
+# Arguments with defaults
+MATRIX_CLUSTER_ID=${1:-mage}
+INTERCEPTOR_APPNAME=${2:-4B}
+NUM_TRAIN_NODE=${3:-4}
 
-# Add mage_workflow.py location and mage/src to PYTHONPATH for Ray workers
-export PYTHONPATH="${SCRIPT_DIR}/..:${SCRIPT_DIR}/../mage/src:${PYTHONPATH}"
+# Extract RAY_ADDRESS from matrix status
+MATRIX_STATUS=$(matrix --cluster_id "$MATRIX_CLUSTER_ID" status 2>&1)
+HEAD_INFO=$(echo "$MATRIX_STATUS" | grep -A1 "Head Info:" | tail -1 | tr -d '{}' | tr ',' '\n')
+HOSTNAME=$(echo "$HEAD_INFO" | grep '"hostname"' | sed 's/.*: *"\([^"]*\)".*/\1/')
+DASHBOARD_PORT=$(echo "$HEAD_INFO" | grep '"dashboard_port"' | sed 's/.*: *\([0-9]*\).*/\1/')
+RAY_ADDRESS="http://${HOSTNAME}:${DASHBOARD_PORT}"
+echo "Using RAY_ADDRESS: $RAY_ADDRESS"
 
-export VLLM_ATTENTION_BACKEND=FLASH_ATTN
-export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:False"
-export VLLM_USE_V1=1
-export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
-export VLLM_ENGINE_ITERATION_TIMEOUT_S=100000000000
-export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-export WANDB_ENTITY=sage-mwm
+RUNTIME_ENV_JSON=$(cat <<EOF
+{
+  "working_dir": ".",
+  "excludes": ["*/logs/", "*/outputs/", "*/wandb/", "*/checkpoints/"],
+  "env_vars": {
+    "PYTHONPATH": "/home/dongwang/workspace/github/rl/mage/src:$PYTHONPATH",
+    "WANDB_ENTITY": "dongwang"
+  }
+}
+EOF
+)
+
+    # "VLLM_ATTENTION_BACKEND": "FLASH_ATTN",
+    # "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False",
+    # "VLLM_USE_V1": "1",
+    # "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1",
+    # "VLLM_ENGINE_ITERATION_TIMEOUT_S": "100000000000",
+# "sage-mwm"
 
 #  matrix --cluster_id mage deploy_applications --action add --applications "[{'model_name': '/datasets/pretrained-llms/Qwen3-4B-Instruct-2507', 'min_replica': 8, 'model_size': 'Qwen3-8B', 'name': '4B', 'use_grpc': 'false', 'ray_resources': {'num_cpus': 1}}]"
 
-python3 train_mage_decrypto_flow.py \
+JOB_ID=$(ray job submit --address="$RAY_ADDRESS" \
+    --working-dir . \
+    --runtime-env-json="${RUNTIME_ENV_JSON}" \
+    --no-wait \
+    -- \
+    python3 decrypto/train_mage_decrypto_flow.py \
     data.train_batch_size=32 \
     data.max_prompt_length=16400 \
     data.max_response_length=8192 \
@@ -66,11 +89,26 @@ python3 train_mage_decrypto_flow.py \
     trainer.default_local_dir=/checkpoint/sage/cerebro/mwm_online_rl/checkpoints \
     trainer.val_before_train=True \
     trainer.n_gpus_per_node=8 \
-    trainer.nnodes=1 \
+    trainer.nnodes=$NUM_TRAIN_NODE \
     trainer.save_freq=10 \
     trainer.test_freq=10 \
     trainer.default_hdfs_dir=null \
     trainer.total_epochs=100 \
-    rllm.workflow.use_workflow=True
+    rllm.workflow.use_workflow=True)
 
-pkill -9 -f 'ray::WorkerDict'
+# pkill -9 -f 'ray::WorkerDict'
+
+# Extract job ID from the submission output (format: "raysubmit_XXXX")
+JOB_ID=$(echo "$JOB_ID" | grep -oE 'raysubmit_[a-zA-Z0-9]+' | head -1)
+echo "Submitted job: $JOB_ID"
+
+cleanup() {
+    echo "Stopping job $JOB_ID..."
+    ray job stop --address="$RAY_ADDRESS" "$JOB_ID"
+    exit 0
+}
+
+trap cleanup INT TERM
+
+# Follow the logs (this blocks until job completes or we interrupt)
+ray job logs --address="$RAY_ADDRESS" --follow "$JOB_ID"

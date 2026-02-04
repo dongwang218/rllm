@@ -21,7 +21,6 @@ import hydra
 from omegaconf import DictConfig
 
 # Add mage and parent directory to the path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "mage", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from mage_workflow import DecryptoMageWorkflow

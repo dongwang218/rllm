@@ -21,11 +21,11 @@ import os
 import sys
 from collections import defaultdict
 from copy import deepcopy
+import fire
 
 from transformers import AutoTokenizer
 
 # Add mage and parent directory to the path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "mage", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from mage_workflow import DecryptoMageWorkflow
@@ -123,23 +123,23 @@ def evaluate_results(results):
     }
 
 
-if __name__ == "__main__":
+def main(
+    output_dir: str,
+    # Model configuration for encoder/decoder team
+    encoder_decoder_model: str = "/datasets/pretrained-llms/Qwen3-4B-Instruct-2507",
+    encoder_decoder_base_url: str = "http://h100-000-169:55153/4B/v1",
+    # Model configuration for interceptor (can be different model/endpoint)
+    # Set to None to use the same model as encoder/decoder
+    interceptor_model: str = "/datasets/pretrained-llms/Llama-3.1-8B-Instruct",  # Can be different
+    interceptor_base_url: str = "http://h100-246-049:58821/8B/v1", # "http://localhost:8001/v1"  # Can be different endpoint
+    use_separate_interceptor_engine: bool = False  # Set to False to use same engine for all agents
+):
     os.environ["TOKENIZERS_PARALLELISM"] = "true"
 
     # Configuration
     n_parallel_tasks = 128
     max_turns = 5  # Maximum number of turns in the game
-
-    # Model configuration for encoder/decoder team
-    encoder_decoder_model = "/datasets/pretrained-llms/Qwen3-4B-Instruct-2507"
-    encoder_decoder_base_url = "http://h100-006-000:33203/4B/v1"
-
-    # Model configuration for interceptor (can be different model/endpoint)
-    # Set to None to use the same model as encoder/decoder
-    interceptor_model = "/datasets/pretrained-llms/Llama-3.1-8B-Instruct"  # Can be different
-    interceptor_base_url = "http://h100-246-049:58821/8B/v1" # "http://localhost:8001/v1"  # Can be different endpoint
-    use_separate_interceptor_engine = False  # Set to False to use same engine for all agents
-
+    
     # Create encoder/decoder rollout engine
     encoder_decoder_tokenizer = AutoTokenizer.from_pretrained(encoder_decoder_model)
     encoder_decoder_engine = OpenAIEngine(
@@ -195,8 +195,12 @@ if __name__ == "__main__":
     metrics = evaluate_results(results)
 
     # Save results
-    os.makedirs("logs", exist_ok=True)
-    with open("logs/decrypto_results.json", "w") as f:
+    output_dir = os.path.join(output_dir, "logs")
+    os.makedirs(output_dir, exist_ok=True)
+    with open(os.path.join(output_dir, "decrypto_results.json"), "w") as f:
         json.dump([episode.to_dict() for episode in results], f, indent=4)
 
     print("\nResults saved to logs/decrypto_results.json")
+
+if __name__ == "__main__":
+    fire.Fire(main)

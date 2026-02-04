@@ -15,7 +15,6 @@ from rllm.workflows.workflow import TerminationEvent, TerminationReason, Workflo
 # Import mage components - these will be available via the mage symlink
 import sys
 import os
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "mage", "src"))
 
 from rllm_client import RllmLMClient
 from mage.arenas.arena import Arena, ArenaConfig

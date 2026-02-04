@@ -18,7 +18,7 @@ import os
 import sys
 
 import hydra
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 # Add mage and parent directory to the path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -30,9 +30,10 @@ from rllm.trainer.agent_trainer import AgentTrainer
 
 
 # ============================================================================
-# HARDCODED FIXED INTERCEPTOR CONFIGURATION
+# DEFAULT FIXED INTERCEPTOR CONFIGURATION
+# These can be overridden via config: +mage.interceptor.endpoint=... +mage.interceptor.model=...
 # ============================================================================
-FIXED_INTERCEPTOR_CONFIG = {
+DEFAULT_INTERCEPTOR_CONFIG = {
     "endpoint": "http://h100-006-000:33203/4B/v1",
     "model": "/datasets/pretrained-llms/Qwen3-4B-Instruct-2507",
     "api_key": "EMPTY",
@@ -45,18 +46,31 @@ FIXED_INTERCEPTOR_CONFIG = {
 # ============================================================================
 
 
+def get_interceptor_config(config: DictConfig) -> dict:
+    """Build interceptor config from hydra config, with defaults."""
+    interceptor_config = DEFAULT_INTERCEPTOR_CONFIG.copy()
+
+    # Override with config values if provided
+    if OmegaConf.select(config, "mage.interceptor.endpoint"):
+        interceptor_config["endpoint"] = config.mage.interceptor.endpoint
+    if OmegaConf.select(config, "mage.interceptor.model"):
+        interceptor_config["model"] = config.mage.interceptor.model
+
+    return interceptor_config
+
+
 class DecryptoWithFixedInterceptorWorkflow(DecryptoMageWorkflow):
     """Decrypto workflow with a fixed interceptor model.
 
     The interceptor uses an external OpenAI-compatible endpoint and is NOT trained.
     Only encoder and decoder are trained.
 
-    Configuration is hardcoded as class constants.
+    Configuration is passed via interceptor_config parameter.
     """
 
-    def __init__(self, **kwargs):
+    def __init__(self, interceptor_config: dict, **kwargs):
         super().__init__(
-            fixed_interceptor_config=FIXED_INTERCEPTOR_CONFIG,
+            fixed_interceptor_config=interceptor_config,
             train_interceptor=False,
             **kwargs,
         )
@@ -74,9 +88,18 @@ def main(config: DictConfig):
 
         train_dataset, test_dataset = prepare_decrypto_data()
 
+    # Build interceptor config from hydra config
+    interceptor_config = get_interceptor_config(config)
+
+    # Get optional trace db path for offline observation
+    trace_db_path = OmegaConf.select(config, "mage.trace_db_path")
+
     print("=" * 60)
     print("Training Decrypto with FIXED interceptor")
-    print(f"  Interceptor config: {FIXED_INTERCEPTOR_CONFIG}")
+    print(f"  Interceptor endpoint: {interceptor_config['endpoint']}")
+    print(f"  Interceptor model: {interceptor_config['model']}")
+    if trace_db_path:
+        print(f"  Trace DB path: {trace_db_path}")
     print("  Only encoder and decoder will be trained.")
     print("=" * 60)
 
@@ -84,6 +107,8 @@ def main(config: DictConfig):
         workflow_class=DecryptoWithFixedInterceptorWorkflow,
         workflow_args={
             "max_turns": 5,
+            "interceptor_config": interceptor_config,
+            "trace_db_path": trace_db_path,
         },
         config=config,
         train_dataset=train_dataset,

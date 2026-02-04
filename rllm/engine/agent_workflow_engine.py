@@ -100,6 +100,10 @@ class AgentWorkflowEngine:
         """
         workflow = await self.workflow_queue.get()
         try:
+            # Propagate training step to workflow if it supports it
+            if hasattr(workflow, "set_training_step") and callable(workflow.set_training_step):
+                workflow.set_training_step(epoch=self.current_epoch, step=self.current_step)
+
             for retry_attempt in range(1, self.retry_limit + 1):
                 uid = f"{task_id}:{rollout_idx}"
                 episode = await workflow.run_with_termination_handling(task=task, uid=uid, **kwargs)

@@ -6,6 +6,10 @@ trained using rllm's RL infrastructure while reusing mage's game environments
 and agent implementations.
 """
 
+import atexit
+import json
+import os
+import time
 from copy import deepcopy
 from typing import Any
 
@@ -14,11 +18,33 @@ from rllm.workflows.workflow import TerminationEvent, TerminationReason, Workflo
 
 # Import mage components - these will be available via the mage symlink
 import sys
-import os
 
 from rllm_client import RllmLMClient
 from mage.arenas.arena import Arena, ArenaConfig
 from mage.envs.common.forkable_env import PZEnvConfig
+
+
+# Global registry of tracers to flush on exit
+_TRACERS_TO_FLUSH: list = []
+
+
+def _flush_all_tracers():
+    """Flush all registered tracers on exit."""
+    for tracer in _TRACERS_TO_FLUSH:
+        try:
+            # Try to flush, but catch shutdown-related errors gracefully
+            tracer.flush(timeout=30.0)
+        except RuntimeError as e:
+            # Expected during interpreter shutdown - executor already closed
+            if "cannot schedule new futures" in str(e) or "shutdown" in str(e).lower():
+                pass  # Silently ignore - traces in queue may be lost
+            else:
+                print(f"[MageWorkflow] Warning: Failed to flush tracer: {e}")
+        except Exception as e:
+            print(f"[MageWorkflow] Warning: Failed to flush tracer: {e}")
+
+
+atexit.register(_flush_all_tracers)
 
 
 class MageWorkflow(Workflow):
@@ -28,6 +54,7 @@ class MageWorkflow(Workflow):
     1. Creates mage agents with RllmLMClient (backed by rllm's RolloutEngine)
     2. Runs the mage Arena rollout (reusing existing mage infrastructure)
     3. Converts the mage rollout results to rllm Episode/Trajectory format
+    4. Optionally stores trajectories to SQLite for offline observation
     """
 
     def __init__(
@@ -37,6 +64,7 @@ class MageWorkflow(Workflow):
         agent_config_cls,
         sys_prompt_ids: dict[str, str],
         agent_rollout_engines: dict[str, Any] | None = None,
+        trace_db_path: str | None = None,
         **kwargs,
     ):
         """Initialize the MageWorkflow.
@@ -48,6 +76,8 @@ class MageWorkflow(Workflow):
             sys_prompt_ids: Dict mapping agent names to their system prompt IDs.
             agent_rollout_engines: Optional dict mapping agent names to specific rollout engines.
                 If None or agent not in dict, uses the default rollout_engine.
+            trace_db_path: Optional path to SQLite database for storing trajectories.
+                If provided, episodes will be stored for offline observation.
             **kwargs: Additional arguments passed to the parent Workflow.
         """
         super().__init__(**kwargs)
@@ -57,10 +87,42 @@ class MageWorkflow(Workflow):
         self.agent_config_cls = agent_config_cls
         self.sys_prompt_ids = sys_prompt_ids
         self.agent_rollout_engines = agent_rollout_engines or {}
+        self.trace_db_path = trace_db_path
+
+        # Lazy-initialized tracer for storing trajectories
+        self._tracer = None
+
+        # Step tracking for trace metadata
+        self._current_epoch = 0
+        self._current_step = 0
+        self._episode_count = 0
 
         # These will be set during reset
         self._arena = None
         self._lm_clients = {}
+
+    def set_training_step(self, epoch: int, step: int) -> None:
+        """Set the current training epoch and step for trace metadata.
+
+        Args:
+            epoch: Current training epoch.
+            step: Current training step within the epoch.
+        """
+        self._current_epoch = epoch
+        self._current_step = step
+
+    def flush_traces(self, timeout: float = 30.0) -> bool:
+        """Flush all pending traces to the database.
+
+        Args:
+            timeout: Maximum time to wait in seconds.
+
+        Returns:
+            True if flush succeeded, False otherwise.
+        """
+        if self._tracer is not None:
+            return self._tracer.flush(timeout=timeout)
+        return True
 
     def _get_rollout_engine_for_agent(self, agent_name: str):
         """Get the appropriate rollout engine for an agent.
@@ -72,6 +134,117 @@ class MageWorkflow(Workflow):
             The rollout engine to use for this agent.
         """
         return self.agent_rollout_engines.get(agent_name, self.rollout_engine)
+
+    def _get_tracer(self):
+        """Lazy-initialize and return the SQLite tracer for storing trajectories."""
+        if self._tracer is None and self.trace_db_path:
+            from rllm.sdk.tracers.sqlite import SqliteTracer
+            self._tracer = SqliteTracer(db_path=self.trace_db_path, namespace="mage")
+            # Register for flushing on exit
+            _TRACERS_TO_FLUSH.append(self._tracer)
+        return self._tracer
+
+    def _store_episode_to_db(self, episode: Episode, mage_result: dict) -> None:
+        """Store episode and trajectory data to SQLite for offline observation.
+
+        Args:
+            episode: The rllm Episode object.
+            mage_result: The raw mage result dict (contains full game state).
+        """
+        tracer = self._get_tracer()
+        if tracer is None:
+            return
+
+        # Increment episode count
+        self._episode_count += 1
+
+        # Build a comprehensive trace of the episode
+        episode_data = {
+            "episode_id": episode.id,
+            "task": episode.task,
+            "is_correct": episode.is_correct,
+            "termination_reason": episode.termination_reason.value if episode.termination_reason else None,
+            "metrics": episode.metrics,
+            "trajectories": [],
+        }
+
+        # Add trajectory data for each agent
+        for traj in episode.trajectories:
+            traj_data = {
+                "agent_name": traj.name,
+                "reward": traj.reward,
+                "steps": [],
+            }
+            for step in traj.steps:
+                step_data = {
+                    "chat_completions": step.chat_completions,
+                    "action": step.action,
+                    "thought": step.thought,
+                    "observation": step.observation,
+                    "reward": step.reward,
+                    "done": step.done,
+                }
+                traj_data["steps"].append(step_data)
+            episode_data["trajectories"].append(traj_data)
+
+        # Also include raw mage rounds for detailed debugging
+        episode_data["mage_rounds"] = mage_result.get("rounds", [])
+
+        # Map termination reason to finish_reason
+        termination_to_finish = {
+            TerminationReason.ENV_DONE: "stop",
+            TerminationReason.MAX_TURNS_EXCEEDED: "length",
+            TerminationReason.MAX_PROMPT_LENGTH_EXCEEDED: "length",
+            TerminationReason.MAX_RESPONSE_LENGTH_EXCEEDED: "length",
+            TerminationReason.TIMEOUT: "stop",
+            TerminationReason.ERROR: "stop",
+            TerminationReason.UNKNOWN: "stop",
+        }
+        finish_reason = termination_to_finish.get(episode.termination_reason, "stop")
+
+        # Get model name from rollout engine if available
+        model_name = getattr(self.rollout_engine, "model", "unknown") if self.rollout_engine else "unknown"
+
+        # Wrap data in OpenAI-compatible format for SqliteTracer
+        # Following the format from OpenAIEngine responses
+        input_payload = {"messages": [{"role": "user", "content": json.dumps(episode.task)}]}
+        output_payload = {
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(episode_data),
+                },
+                "finish_reason": finish_reason,
+                "index": 0,
+            }],
+            "usage": {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+            },
+            "model": model_name,
+        }
+
+        # Log as a trace
+        tracer.log_llm_call(
+            name="mage_episode",
+            input=input_payload,
+            output=output_payload,
+            model=model_name,
+            latency_ms=0,
+            tokens={"prompt": 0, "completion": 0, "total": 0},
+            session_name=episode.id,
+            metadata={
+                "game_type": self.__class__.__name__,
+                "is_correct": episode.is_correct,
+                "reward": episode.metrics.get("reward", 0.0) if episode.metrics else 0.0,
+                "termination_reason": episode.termination_reason.value if episode.termination_reason else None,
+                "epoch": self._current_epoch,
+                "step": self._current_step,
+                "episode_count": self._episode_count,
+            },
+            session_uids=[episode.id],
+        )
 
     def _create_agent_config_kwargs(self, agent_name: str, sys_prompt_id: str) -> dict:
         """Create kwargs for agent config creation.
@@ -322,6 +495,9 @@ class MageWorkflow(Workflow):
         mage_result = mage_results[0]
         episode = self._convert_mage_result_to_episode(mage_result, task, uid)
 
+        # Store episode to SQLite for offline observation (if trace_db_path is set)
+        self._store_episode_to_db(episode, mage_result)
+
         return episode
 
 
@@ -370,6 +546,9 @@ class DecryptoMageWorkflow(MageWorkflow):
     - Separate rollout engines for different agents
     - Fixed interceptor using an external OpenAI-compatible endpoint (not trained)
     """
+
+    # Class variable to track if we've logged the interceptor engine creation
+    _interceptor_engine_logged = False
 
     def __init__(
         self,
@@ -473,7 +652,9 @@ class DecryptoMageWorkflow(MageWorkflow):
                     },
                 )
                 self.agent_rollout_engines["interceptor"] = fixed_engine
-                print(f"[DecryptoMageWorkflow] Created fixed OpenAIEngine for interceptor: {config['endpoint']}")
+                if not DecryptoMageWorkflow._interceptor_engine_logged:
+                    print(f"[DecryptoMageWorkflow] Created fixed OpenAIEngine for interceptor: {config['endpoint']}")
+                    DecryptoMageWorkflow._interceptor_engine_logged = True
 
         return super()._get_rollout_engine_for_agent(agent_name)
 

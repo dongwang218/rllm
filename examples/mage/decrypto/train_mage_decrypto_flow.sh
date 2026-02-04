@@ -1,22 +1,52 @@
-set -x
+set -e
 
 # Arguments with defaults
 MATRIX_CLUSTER_ID=${1:-mage}
 INTERCEPTOR_APPNAME=${2:-4B}
 NUM_TRAIN_NODE=${3:-4}
+TRACE_DB_PATH=${4:-$(pwd)/mage-decrypto-traces.db}
 
-# Extract RAY_ADDRESS from matrix status
-MATRIX_STATUS=$(matrix --cluster_id "$MATRIX_CLUSTER_ID" status 2>&1)
-HEAD_INFO=$(echo "$MATRIX_STATUS" | grep -A1 "Head Info:" | tail -1 | tr -d '{}' | tr ',' '\n')
+echo "Fetching cluster info for: $MATRIX_CLUSTER_ID"
+
+# Extract RAY_ADDRESS from matrix status (suppress verbose output)
+MATRIX_STATUS=$(matrix --cluster_id "$MATRIX_CLUSTER_ID" status 2>/dev/null)
+# JSON is on the same line as "Head Info:", extract it
+HEAD_INFO=$(echo "$MATRIX_STATUS" | grep "Head Info:" | sed 's/.*Head Info: *//' | tr -d '{}' | tr ',' '\n')
 HOSTNAME=$(echo "$HEAD_INFO" | grep '"hostname"' | sed 's/.*: *"\([^"]*\)".*/\1/')
 DASHBOARD_PORT=$(echo "$HEAD_INFO" | grep '"dashboard_port"' | sed 's/.*: *\([0-9]*\).*/\1/')
+
+# Validate RAY_ADDRESS
+if [ -z "$HOSTNAME" ] || [ -z "$DASHBOARD_PORT" ]; then
+    echo "ERROR: Failed to extract RAY_ADDRESS from matrix status"
+    echo "Run 'matrix --cluster_id $MATRIX_CLUSTER_ID status' to debug"
+    exit 1
+fi
+
 RAY_ADDRESS="http://${HOSTNAME}:${DASHBOARD_PORT}"
-echo "Using RAY_ADDRESS: $RAY_ADDRESS"
+echo "  RAY_ADDRESS: $RAY_ADDRESS"
+
+# Extract interceptor endpoint and model from app metadata (suppress verbose output)
+APP_METADATA=$(matrix --cluster_id "$MATRIX_CLUSTER_ID" get_app_metadata "$INTERCEPTOR_APPNAME" 2>/dev/null)
+INTERCEPTOR_MODEL=$(echo "$APP_METADATA" | grep "^model_name:" | sed 's/model_name: *//')
+INTERCEPTOR_ENDPOINT=$(echo "$APP_METADATA" | grep "^endpoints:" | sed "s/.*'head': '\([^']*\)'.*/\1/")
+
+# Validate interceptor config
+if [ -z "$INTERCEPTOR_MODEL" ] || [ -z "$INTERCEPTOR_ENDPOINT" ]; then
+    echo "ERROR: Failed to extract interceptor config from app metadata"
+    echo "Run 'matrix --cluster_id $MATRIX_CLUSTER_ID get_app_metadata $INTERCEPTOR_APPNAME' to debug"
+    exit 1
+fi
+
+echo "  INTERCEPTOR_MODEL: $INTERCEPTOR_MODEL"
+echo "  INTERCEPTOR_ENDPOINT: $INTERCEPTOR_ENDPOINT"
+echo "  TRACE_DB_PATH: $TRACE_DB_PATH"
+
+rm -rf $TRACE_DB_PATH
 
 RUNTIME_ENV_JSON=$(cat <<EOF
 {
   "working_dir": ".",
-  "excludes": ["*/logs/", "*/outputs/", "*/wandb/", "*/checkpoints/"],
+  "excludes": ["*.db", "*/logs/", "*/outputs/", "*/wandb/", "*/checkpoints/"],
   "env_vars": {
     "PYTHONPATH": "/home/dongwang/workspace/github/rl/mage/src:$PYTHONPATH",
     "WANDB_ENTITY": "dongwang"
@@ -94,7 +124,10 @@ JOB_ID=$(ray job submit --address="$RAY_ADDRESS" \
     trainer.test_freq=10 \
     trainer.default_hdfs_dir=null \
     trainer.total_epochs=100 \
-    rllm.workflow.use_workflow=True)
+    rllm.workflow.use_workflow=True \
+    +mage.interceptor.endpoint="$INTERCEPTOR_ENDPOINT" \
+    +mage.interceptor.model="$INTERCEPTOR_MODEL" \
+    +mage.trace_db_path="$TRACE_DB_PATH")
 
 # pkill -9 -f 'ray::WorkerDict'
 

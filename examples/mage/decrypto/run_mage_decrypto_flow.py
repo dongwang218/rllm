@@ -131,13 +131,14 @@ def main(
     # Model configuration for interceptor (can be different model/endpoint)
     # Set to None to use the same model as encoder/decoder
     interceptor_model: str = "/datasets/pretrained-llms/Llama-3.1-8B-Instruct",  # Can be different
-    interceptor_base_url: str = "http://h100-246-049:58821/8B/v1", # "http://localhost:8001/v1"  # Can be different endpoint
-    use_separate_interceptor_engine: bool = False  # Set to False to use same engine for all agents
+    interceptor_base_url: str = "http://h100-246-049:58821/8B/v1",  # Can be different endpoint
+    use_separate_interceptor_engine: bool = False,  # Set to False to use same engine for all agents
+    trace_db_path: str | None = None,  # Optional path to SQLite database for storing traces
 ):
     os.environ["TOKENIZERS_PARALLELISM"] = "true"
 
     # Configuration
-    n_parallel_tasks = 128
+    n_parallel_tasks = 256
     max_turns = 5  # Maximum number of turns in the game
     
     # Create encoder/decoder rollout engine
@@ -174,6 +175,7 @@ def main(
         workflow_args={
             "max_turns": max_turns,
             "interceptor_rollout_engine": interceptor_engine,
+            "trace_db_path": trace_db_path,
         },
         rollout_engine=encoder_decoder_engine,
         config=None,
@@ -187,6 +189,8 @@ def main(
     print(f"Encoder/Decoder model: {encoder_decoder_model}")
     if interceptor_engine:
         print(f"Interceptor model: {interceptor_model}")
+    if trace_db_path:
+        print(f"Trace DB path: {trace_db_path}")
 
     results = asyncio.run(engine.execute_tasks(tasks))
 

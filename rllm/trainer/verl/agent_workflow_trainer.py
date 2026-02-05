@@ -270,10 +270,17 @@ class AgentWorkflowPPOTrainer(RayPPOTrainer):
                         size_mask[:max_batch_size] = True
                         last_step_batch = last_step_batch[size_mask]  # filtered last steps
 
-                        # now we go through all the non_last_step_batch and keep everything that has same trajectory_id that exists in the filtered last steps
+                        # now we go through all the non_last_step_batch and keep everything that has same (trajectory_id, episode_id) that exists in the filtered last steps
                         valid_last_step_trajectory_ids = last_step_batch.non_tensor_batch["trajectory_ids"]
+                        valid_last_step_episode_ids = last_step_batch.non_tensor_batch["episode_ids"]
+                        valid_keys = set(zip(valid_last_step_trajectory_ids, valid_last_step_episode_ids))
+
                         non_last_step_trajectory_ids = non_last_step_batch.non_tensor_batch["trajectory_ids"]
-                        non_last_step_mask = np.isin(non_last_step_trajectory_ids, valid_last_step_trajectory_ids)
+                        non_last_step_episode_ids = non_last_step_batch.non_tensor_batch["episode_ids"]
+                        non_last_step_mask = np.array([
+                            (traj_id, eps_id) in valid_keys
+                            for traj_id, eps_id in zip(non_last_step_trajectory_ids, non_last_step_episode_ids)
+                        ])
                         non_last_step_batch = non_last_step_batch[non_last_step_mask]
 
                         # concatenate then pad
@@ -376,7 +383,7 @@ class AgentWorkflowPPOTrainer(RayPPOTrainer):
 
                         if self.config.rllm.stepwise_advantage.enable and self.config.rllm.stepwise_advantage.mode == "broadcast":
                             # Merging the separated out steps using the advantage from last steps
-                            self._stepwise_advantage_broadcast(batch, non_last_step_batch)
+                            non_last_step_batch = self._stepwise_advantage_broadcast(batch, non_last_step_batch)
                             batch = DataProto.concat([batch, non_last_step_batch])
 
                     # remove invalid items filtered out due to compact filtering
@@ -636,6 +643,8 @@ class AgentWorkflowPPOTrainer(RayPPOTrainer):
         # Assignment
         non_last_step_batch.batch["advantages"] = final_advantage
         non_last_step_batch.batch["returns"] = final_advantage
+
+        return non_last_step_batch
 
     def _pad_dataproto_to_world_size(self, batch):
         world_sizes = []

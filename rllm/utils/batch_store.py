@@ -72,6 +72,8 @@ class BatchStore:
 
         self._queue: Queue = Queue(maxsize=max_queue_size)
         self._shutdown = threading.Event()
+        self._batches_written = 0
+        self._batches_queued = 0
         self._worker_thread = threading.Thread(target=self._worker, daemon=True, name="BatchStore-Worker")
         self._worker_thread.start()
         self._logged_once = False
@@ -112,6 +114,7 @@ class BatchStore:
             conn.execute("PRAGMA journal_mode = DELETE")
             conn.execute("PRAGMA synchronous = NORMAL")
             self._init_db(conn)
+            print(f"[BatchStore] Worker initialized, database at {self.db_path}")
 
             while not self._shutdown.is_set():
                 try:
@@ -119,12 +122,37 @@ class BatchStore:
                     if item is None:  # Shutdown signal
                         break
                     self._write_batch(conn, item)
+                    self._batches_written += 1
+                    if self._batches_written % 10 == 0:
+                        print(f"[BatchStore] Written {self._batches_written} batches to {self.db_path}")
                     self._queue.task_done()
                 except Empty:
                     continue
                 except Exception as e:
+                    import traceback
                     print(f"[BatchStore] Error writing batch: {e}")
+                    traceback.print_exc()
                     self._queue.task_done()
+
+            # Drain remaining items in queue before exiting
+            while not self._queue.empty():
+                try:
+                    item = self._queue.get_nowait()
+                    if item is not None:
+                        self._write_batch(conn, item)
+                        self._batches_written += 1
+                    self._queue.task_done()
+                except Empty:
+                    break
+                except Exception as e:
+                    print(f"[BatchStore] Error draining queue: {e}")
+                    self._queue.task_done()
+
+            print(f"[BatchStore] Worker shutting down, total batches written: {self._batches_written}")
+        except Exception as e:
+            import traceback
+            print(f"[BatchStore] Worker failed to initialize: {e}")
+            traceback.print_exc()
         finally:
             if conn:
                 conn.close()
@@ -198,13 +226,20 @@ class BatchStore:
             self._logged_once = True
 
         # Extract batch data
-        batch_data = self._extract_batch_data(batch)
+        try:
+            batch_data = self._extract_batch_data(batch)
+        except Exception as e:
+            print(f"[BatchStore] Error extracting batch data: {e}")
+            import traceback
+            traceback.print_exc()
+            return False
 
-        # Count unique episodes and trajectories
-        episode_ids = batch.non_tensor_batch.get("episode_ids", [])
-        trajectory_ids = batch.non_tensor_batch.get("trajectory_ids", [])
-        num_episodes = len(set(episode_ids)) if episode_ids is not None else 0
-        num_trajectories = len(set(trajectory_ids)) if trajectory_ids is not None else 0
+        # Count unique episodes and trajectories (handle missing attributes)
+        non_tensor_batch = getattr(batch, "non_tensor_batch", None) or {}
+        episode_ids = non_tensor_batch.get("episode_ids", []) if isinstance(non_tensor_batch, dict) else []
+        trajectory_ids = non_tensor_batch.get("trajectory_ids", []) if isinstance(non_tensor_batch, dict) else []
+        num_episodes = len(set(episode_ids)) if episode_ids is not None and len(episode_ids) > 0 else 0
+        num_trajectories = len(set(trajectory_ids)) if trajectory_ids is not None and len(trajectory_ids) > 0 else 0
 
         # Build metadata
         metadata = {
@@ -230,9 +265,10 @@ class BatchStore:
 
         try:
             self._queue.put_nowait(item)
+            self._batches_queued += 1
             return True
-        except Exception:
-            print(f"[BatchStore] Queue full, dropping batch {batch_id}")
+        except Exception as e:
+            print(f"[BatchStore] Queue full, dropping batch {batch_id}: {e}")
             return False
 
     def _extract_batch_data(self, batch) -> dict:
@@ -244,7 +280,8 @@ class BatchStore:
         }
 
         # Extract tensor batch (convert to lists for JSON)
-        if hasattr(batch, "batch") and batch.batch:
+        # Use 'is not None' instead of truthy check since TensorDict doesn't support bool conversion
+        if hasattr(batch, "batch") and batch.batch is not None:
             for key, value in batch.batch.items():
                 try:
                     data["tensor_batch"][key] = _convert_to_serializable(value)
@@ -252,7 +289,7 @@ class BatchStore:
                     data["tensor_batch"][key] = f"<serialization error: {e}>"
 
         # Extract non-tensor batch
-        if hasattr(batch, "non_tensor_batch") and batch.non_tensor_batch:
+        if hasattr(batch, "non_tensor_batch") and batch.non_tensor_batch is not None:
             for key, value in batch.non_tensor_batch.items():
                 try:
                     data["non_tensor_batch"][key] = _convert_to_serializable(value)
@@ -260,7 +297,7 @@ class BatchStore:
                     data["non_tensor_batch"][key] = f"<serialization error: {e}>"
 
         # Extract meta info
-        if hasattr(batch, "meta_info") and batch.meta_info:
+        if hasattr(batch, "meta_info") and batch.meta_info is not None:
             for key, value in batch.meta_info.items():
                 try:
                     data["meta_info"][key] = _convert_to_serializable(value)
@@ -287,10 +324,16 @@ class BatchStore:
 
     def close(self) -> None:
         """Shutdown the store and flush remaining batches."""
+        queue_size = self._queue.qsize()
+        if queue_size > 0:
+            print(f"[BatchStore] Closing with {queue_size} batches still in queue, waiting...")
         self._shutdown.set()
         try:
             self._queue.put_nowait(None)  # Signal worker to stop
         except Exception:
             pass
         if self._worker_thread.is_alive():
-            self._worker_thread.join(timeout=5.0)
+            self._worker_thread.join(timeout=30.0)  # Wait up to 30 seconds
+            if self._worker_thread.is_alive():
+                print(f"[BatchStore] Warning: Worker thread did not shutdown cleanly")
+        print(f"[BatchStore] Closed. Batches queued: {self._batches_queued}, written: {self._batches_written}")

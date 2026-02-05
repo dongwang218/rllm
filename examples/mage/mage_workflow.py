@@ -751,3 +751,28 @@ class DecryptoMageWorkflow(MageWorkflow):
             del trajectories[agent_name]
 
         return trajectories
+
+    def _convert_mage_result_to_episode(self, mage_result: dict, task: dict, uid: str) -> Episode:
+        """Override to set is_correct based on which agents are being trained.
+
+        When training only the interceptor, is_correct should be True when the
+        interceptor wins (env_reward < 0 from encoder/decoder perspective).
+        """
+        episode = super()._convert_mage_result_to_episode(mage_result, task, uid)
+
+        # Determine is_correct based on trained agents' perspective
+        if self.train_agents == {"interceptor"}:
+            # Training only interceptor: success = interceptor wins = env_reward < 0
+            env_reward = episode.metrics.get("reward", 0.0) if episode.metrics else 0.0
+            episode.is_correct = env_reward < 0
+            # Also invert the reward metric so validation logs show interceptor's perspective
+            episode.metrics["reward"] = -env_reward
+        elif "interceptor" not in self.train_agents:
+            # Training only encoder/decoder: success = encoder/decoder wins = env_reward > 0
+            # This is the default behavior, no change needed
+            pass
+        else:
+            # Training mixed agents: use default (encoder/decoder perspective)
+            pass
+
+        return episode

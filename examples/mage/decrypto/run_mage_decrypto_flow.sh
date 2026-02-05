@@ -1,4 +1,5 @@
 set -e
+set -x
 
 # Arguments with defaults
 MATRIX_CLUSTER_ID=${1:-mage}

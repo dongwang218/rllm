@@ -5,15 +5,20 @@ MATRIX_CLUSTER_ID=${1:-mage}
 FIXED_APPNAME=${2:-4B}
 TRAIN_AGENTS=${3:-encoder,decoder}
 NUM_TRAIN_NODE=${4:-4}
+EXP_PREFIX=${5:-decrypto-qwen3-4b}
 
 # Build experiment name from train_agents (replace commas with dashes)
 TRAIN_AGENTS_SLUG=$(echo "$TRAIN_AGENTS" | tr ',' '-')
-EXP_NAME="decrypto-qwen3-4b-${TRAIN_AGENTS_SLUG}"
+EXP_NAME="${EXP_PREFIX}-${TRAIN_AGENTS_SLUG}"
+
+OUTDIR="/checkpoint/sage/cerebro/mwm_online_rl/${EXP_NAME}"
 
 # Paths derived from experiment name
-TRACE_DB_PATH=$(pwd)/mage-decrypto-traces-${EXP_NAME}.db
-BATCH_DB_PATH=$(pwd)/training-batches-${EXP_NAME}.db
-CHECKPOINT_PATH=$(pwd)/checkpoints-${EXP_NAME}
+TRACE_DB_PATH=$OUTDIR/unroll-traces.db
+BATCH_DB_PATH=$OUTDIR/training-batches.db
+CHECKPOINT_PATH=$OUTDIR/checkpoints
+
+rm -rf $OUTDIR
 
 echo "Configuration:"
 echo "  MATRIX_CLUSTER_ID: $MATRIX_CLUSTER_ID"
@@ -66,7 +71,7 @@ RUNTIME_ENV_JSON=$(cat <<EOF
   "excludes": ["*.db", "*/logs/", "*/outputs/", "*/wandb/", "*/checkpoints/"],
   "env_vars": {
     "PYTHONPATH": "/home/dongwang/workspace/github/rl/mage/src:$PYTHONPATH",
-    "WANDB_ENTITY": "dongwang"
+    "WANDB_ENTITY": "sage-mwm"
   }
 }
 EOF
@@ -142,12 +147,13 @@ JOB_ID=$(ray job submit --address="$RAY_ADDRESS" \
     trainer.default_hdfs_dir=null \
     trainer.total_epochs=100 \
     rllm.workflow.use_workflow=True \
-    +mage.train_agents="$TRAIN_AGENTS" \
+    +mage.train_agents="[$TRAIN_AGENTS]" \
     +mage.fixed_endpoint.endpoint="$FIXED_ENDPOINT" \
     +mage.fixed_endpoint.model="$FIXED_MODEL" \
     +mage.trace_db_path="$TRACE_DB_PATH" \
     rllm.batch_store.enable=True \
-    rllm.batch_store.path="$BATCH_DB_PATH"
+    rllm.batch_store.path="$BATCH_DB_PATH" \
+    rllm.batch_store.sample_rate=1.0
     )
 
 # pkill -9 -f 'ray::WorkerDict'

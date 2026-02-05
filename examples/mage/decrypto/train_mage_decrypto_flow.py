@@ -72,14 +72,16 @@ def get_train_agents(config: DictConfig) -> list[str]:
     Config format: +mage.train_agents="encoder,decoder" or +mage.train_agents="[encoder,decoder]"
     Default: ["encoder", "decoder"] (train encoder and decoder, fixed interceptor)
     """
+    from omegaconf import ListConfig
+
     train_agents_str = OmegaConf.select(config, "mage.train_agents")
 
     if train_agents_str is None:
         # Default: train encoder and decoder
         return ["encoder", "decoder"]
 
-    # Handle list format from config
-    if isinstance(train_agents_str, (list, tuple)):
+    # Handle list format from config (including OmegaConf ListConfig)
+    if isinstance(train_agents_str, (list, tuple, ListConfig)):
         return list(train_agents_str)
 
     # Handle string format: "encoder,decoder" or "[encoder,decoder]"

@@ -2,13 +2,26 @@ set -e
 
 # Arguments with defaults
 MATRIX_CLUSTER_ID=${1:-mage}
-INTERCEPTOR_APPNAME=${2:-4B}
-NUM_TRAIN_NODE=${3:-4}
-TRACE_DB_PATH=${4:-$(pwd)/mage-decrypto-traces.db}
-BATCH_DB_PATH=${5:-$(pwd)/training-batches.db}
+FIXED_APPNAME=${2:-4B}
+TRAIN_AGENTS=${3:-encoder,decoder}
+NUM_TRAIN_NODE=${4:-4}
 
-CHECKPOINT_PATH=$(pwd)/checkpoints # /checkpoint/sage/cerebro/mwm_online_rl/checkpoints
+# Build experiment name from train_agents (replace commas with dashes)
+TRAIN_AGENTS_SLUG=$(echo "$TRAIN_AGENTS" | tr ',' '-')
+EXP_NAME="decrypto-qwen3-4b-${TRAIN_AGENTS_SLUG}"
 
+# Paths derived from experiment name
+TRACE_DB_PATH=$(pwd)/mage-decrypto-traces-${EXP_NAME}.db
+BATCH_DB_PATH=$(pwd)/training-batches-${EXP_NAME}.db
+CHECKPOINT_PATH=$(pwd)/checkpoints-${EXP_NAME}
+
+echo "Configuration:"
+echo "  MATRIX_CLUSTER_ID: $MATRIX_CLUSTER_ID"
+echo "  TRAIN_AGENTS: $TRAIN_AGENTS"
+echo "  FIXED_APPNAME: $FIXED_APPNAME"
+echo "  EXP_NAME: $EXP_NAME"
+
+echo ""
 echo "Fetching cluster info for: $MATRIX_CLUSTER_ID"
 
 # Extract RAY_ADDRESS from matrix status (suppress verbose output)
@@ -28,20 +41,20 @@ fi
 RAY_ADDRESS="http://${HOSTNAME}:${DASHBOARD_PORT}"
 echo "  RAY_ADDRESS: $RAY_ADDRESS"
 
-# Extract interceptor endpoint and model from app metadata (suppress verbose output)
-APP_METADATA=$(matrix --cluster_id "$MATRIX_CLUSTER_ID" get_app_metadata "$INTERCEPTOR_APPNAME" 2>/dev/null)
-INTERCEPTOR_MODEL=$(echo "$APP_METADATA" | grep "^model_name:" | sed 's/model_name: *//')
-INTERCEPTOR_ENDPOINT=$(echo "$APP_METADATA" | grep "^endpoints:" | sed "s/.*'head': '\([^']*\)'.*/\1/")
+# Extract fixed endpoint and model from app metadata (suppress verbose output)
+APP_METADATA=$(matrix --cluster_id "$MATRIX_CLUSTER_ID" get_app_metadata "$FIXED_APPNAME" 2>/dev/null)
+FIXED_MODEL=$(echo "$APP_METADATA" | grep "^model_name:" | sed 's/model_name: *//')
+FIXED_ENDPOINT=$(echo "$APP_METADATA" | grep "^endpoints:" | sed "s/.*'head': '\([^']*\)'.*/\1/")
 
-# Validate interceptor config
-if [ -z "$INTERCEPTOR_MODEL" ] || [ -z "$INTERCEPTOR_ENDPOINT" ]; then
-    echo "ERROR: Failed to extract interceptor config from app metadata"
-    echo "Run 'matrix --cluster_id $MATRIX_CLUSTER_ID get_app_metadata $INTERCEPTOR_APPNAME' to debug"
+# Validate fixed endpoint config
+if [ -z "$FIXED_MODEL" ] || [ -z "$FIXED_ENDPOINT" ]; then
+    echo "ERROR: Failed to extract fixed endpoint config from app metadata"
+    echo "Run 'matrix --cluster_id $MATRIX_CLUSTER_ID get_app_metadata $FIXED_APPNAME' to debug"
     exit 1
 fi
 
-echo "  INTERCEPTOR_MODEL: $INTERCEPTOR_MODEL"
-echo "  INTERCEPTOR_ENDPOINT: $INTERCEPTOR_ENDPOINT"
+echo "  FIXED_MODEL: $FIXED_MODEL"
+echo "  FIXED_ENDPOINT: $FIXED_ENDPOINT"
 echo "  TRACE_DB_PATH: $TRACE_DB_PATH"
 echo "  BATCH_DB_PATH: $BATCH_DB_PATH"
 
@@ -119,7 +132,7 @@ JOB_ID=$(ray job submit --address="$RAY_ADDRESS" \
     trainer.critic_warmup=0 \
     trainer.logger=['console','wandb'] \
     trainer.project_name='mage-decrypto' \
-    trainer.experiment_name='decrypto-qwen3-4b' \
+    trainer.experiment_name="$EXP_NAME" \
     trainer.default_local_dir="$CHECKPOINT_PATH" \
     trainer.val_before_train=True \
     trainer.n_gpus_per_node=8 \
@@ -129,8 +142,9 @@ JOB_ID=$(ray job submit --address="$RAY_ADDRESS" \
     trainer.default_hdfs_dir=null \
     trainer.total_epochs=100 \
     rllm.workflow.use_workflow=True \
-    +mage.interceptor.endpoint="$INTERCEPTOR_ENDPOINT" \
-    +mage.interceptor.model="$INTERCEPTOR_MODEL" \
+    +mage.train_agents="$TRAIN_AGENTS" \
+    +mage.fixed_endpoint.endpoint="$FIXED_ENDPOINT" \
+    +mage.fixed_endpoint.model="$FIXED_MODEL" \
     +mage.trace_db_path="$TRACE_DB_PATH" \
     rllm.batch_store.enable=True \
     rllm.batch_store.path="$BATCH_DB_PATH"

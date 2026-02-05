@@ -10,8 +10,9 @@ Rewards:
 - Encoder and decoder: win = +1, tie = 0, lose = -1
 - Interceptor: win = +1 (when encoder/decoder lose), tie = 0, lose = -1
 
-This script trains encoder/decoder with a FIXED interceptor model.
-The interceptor uses an external OpenAI-compatible endpoint and is NOT trained.
+This script supports training any combination of agents:
+- Agents in train_agents list are trained using the rollout engine
+- Agents NOT in train_agents use a fixed external endpoint
 """
 
 import os
@@ -30,10 +31,10 @@ from rllm.trainer.agent_trainer import AgentTrainer
 
 
 # ============================================================================
-# DEFAULT FIXED INTERCEPTOR CONFIGURATION
-# These can be overridden via config: +mage.interceptor.endpoint=... +mage.interceptor.model=...
+# DEFAULT FIXED ENDPOINT CONFIGURATION
+# These can be overridden via config: +mage.fixed_endpoint.endpoint=... +mage.fixed_endpoint.model=...
 # ============================================================================
-DEFAULT_INTERCEPTOR_CONFIG = {
+DEFAULT_FIXED_ENDPOINT_CONFIG = {
     "endpoint": "http://h100-006-000:33203/4B/v1",
     "model": "/datasets/pretrained-llms/Qwen3-4B-Instruct-2507",
     "api_key": "EMPTY",
@@ -46,34 +47,47 @@ DEFAULT_INTERCEPTOR_CONFIG = {
 # ============================================================================
 
 
-def get_interceptor_config(config: DictConfig) -> dict:
-    """Build interceptor config from hydra config, with defaults."""
-    interceptor_config = DEFAULT_INTERCEPTOR_CONFIG.copy()
+def get_fixed_endpoint_config(config: DictConfig) -> dict:
+    """Build fixed endpoint config from hydra config, with defaults."""
+    endpoint_config = DEFAULT_FIXED_ENDPOINT_CONFIG.copy()
 
-    # Override with config values if provided
+    # Override with config values if provided (new style)
+    if OmegaConf.select(config, "mage.fixed_endpoint.endpoint"):
+        endpoint_config["endpoint"] = config.mage.fixed_endpoint.endpoint
+    if OmegaConf.select(config, "mage.fixed_endpoint.model"):
+        endpoint_config["model"] = config.mage.fixed_endpoint.model
+
+    # Legacy support: check for mage.interceptor.* keys
     if OmegaConf.select(config, "mage.interceptor.endpoint"):
-        interceptor_config["endpoint"] = config.mage.interceptor.endpoint
+        endpoint_config["endpoint"] = config.mage.interceptor.endpoint
     if OmegaConf.select(config, "mage.interceptor.model"):
-        interceptor_config["model"] = config.mage.interceptor.model
+        endpoint_config["model"] = config.mage.interceptor.model
 
-    return interceptor_config
+    return endpoint_config
 
 
-class DecryptoWithFixedInterceptorWorkflow(DecryptoMageWorkflow):
-    """Decrypto workflow with a fixed interceptor model.
+def get_train_agents(config: DictConfig) -> list[str]:
+    """Get list of agents to train from config.
 
-    The interceptor uses an external OpenAI-compatible endpoint and is NOT trained.
-    Only encoder and decoder are trained.
-
-    Configuration is passed via interceptor_config parameter.
+    Config format: +mage.train_agents="encoder,decoder" or +mage.train_agents="[encoder,decoder]"
+    Default: ["encoder", "decoder"] (train encoder and decoder, fixed interceptor)
     """
+    train_agents_str = OmegaConf.select(config, "mage.train_agents")
 
-    def __init__(self, interceptor_config: dict, **kwargs):
-        super().__init__(
-            fixed_interceptor_config=interceptor_config,
-            train_interceptor=False,
-            **kwargs,
-        )
+    if train_agents_str is None:
+        # Default: train encoder and decoder
+        return ["encoder", "decoder"]
+
+    # Handle list format from config
+    if isinstance(train_agents_str, (list, tuple)):
+        return list(train_agents_str)
+
+    # Handle string format: "encoder,decoder" or "[encoder,decoder]"
+    train_agents_str = str(train_agents_str).strip()
+    if train_agents_str.startswith("[") and train_agents_str.endswith("]"):
+        train_agents_str = train_agents_str[1:-1]
+
+    return [a.strip() for a in train_agents_str.split(",") if a.strip()]
 
 
 @hydra.main(config_path="pkg://rllm.trainer.config", config_name="agent_ppo_trainer", version_base=None)
@@ -88,26 +102,34 @@ def main(config: DictConfig):
 
         train_dataset, test_dataset = prepare_decrypto_data()
 
-    # Build interceptor config from hydra config
-    interceptor_config = get_interceptor_config(config)
+    # Build config from hydra config
+    fixed_endpoint_config = get_fixed_endpoint_config(config)
+    train_agents = get_train_agents(config)
 
     # Get optional trace db path for offline observation
     trace_db_path = OmegaConf.select(config, "mage.trace_db_path")
 
+    # Determine which agents use fixed endpoint
+    all_agents = {"encoder", "decoder", "interceptor"}
+    fixed_agents = all_agents - set(train_agents)
+
     print("=" * 60)
-    print("Training Decrypto with FIXED interceptor")
-    print(f"  Interceptor endpoint: {interceptor_config['endpoint']}")
-    print(f"  Interceptor model: {interceptor_config['model']}")
+    print("Training Decrypto")
+    print(f"  Training agents: {train_agents}")
+    if fixed_agents:
+        print(f"  Fixed agents: {list(fixed_agents)}")
+        print(f"  Fixed endpoint: {fixed_endpoint_config['endpoint']}")
+        print(f"  Fixed model: {fixed_endpoint_config['model']}")
     if trace_db_path:
         print(f"  Trace DB path: {trace_db_path}")
-    print("  Only encoder and decoder will be trained.")
     print("=" * 60)
 
     trainer = AgentTrainer(
-        workflow_class=DecryptoWithFixedInterceptorWorkflow,
+        workflow_class=DecryptoMageWorkflow,
         workflow_args={
             "max_turns": 5,
-            "interceptor_config": interceptor_config,
+            "train_agents": train_agents,
+            "fixed_endpoint_config": fixed_endpoint_config if fixed_agents else None,
             "trace_db_path": trace_db_path,
         },
         config=config,

@@ -556,17 +556,20 @@ class DecryptoMageWorkflow(MageWorkflow):
     - interceptor: win = 1 (when encoder/decoder lose), lose = 0
 
     This workflow supports:
-    - Separate rollout engines for different agents
-    - Fixed interceptor using an external OpenAI-compatible endpoint (not trained)
+    - Training any combination of agents (encoder, decoder, interceptor)
+    - Fixed agents using an external OpenAI-compatible endpoint (not trained)
     """
 
-    # Class variable to track if we've logged the interceptor engine creation
-    _interceptor_engine_logged = False
+    # Class variable to track if we've logged the fixed engine creation
+    _fixed_engine_logged = set()
 
     def __init__(
         self,
         max_turns: int = 5,
         prompt_library: str = "decrypto.json",
+        train_agents: list[str] | None = None,
+        fixed_endpoint_config: dict | None = None,
+        # Legacy parameters for backwards compatibility
         interceptor_rollout_engine=None,
         fixed_interceptor_config: dict | None = None,
         train_interceptor: bool = True,
@@ -577,11 +580,11 @@ class DecryptoMageWorkflow(MageWorkflow):
         Args:
             max_turns: Maximum number of turns in the game (default 5).
             prompt_library: Name of the prompt library file for decrypto.
-            interceptor_rollout_engine: Optional separate rollout engine for the
-                interceptor agent. If None, uses the same engine as encoder/decoder.
-            fixed_interceptor_config: Config dict for fixed interceptor endpoint.
-                If set, uses an external OpenAI-compatible endpoint for interceptor
-                (NOT trained). Keys:
+            train_agents: List of agent names to train, e.g. ["encoder", "decoder"].
+                Agents not in this list use the fixed endpoint. If None, defaults to
+                all agents or uses legacy train_interceptor logic.
+            fixed_endpoint_config: Config dict for fixed endpoint used by non-trained agents.
+                Keys:
                 - endpoint: str, e.g. "http://localhost:8000/v1"
                 - model: str, model name/path
                 - api_key: str, default "EMPTY"
@@ -590,8 +593,9 @@ class DecryptoMageWorkflow(MageWorkflow):
                 - max_prompt_length: int, default 10240
                 - max_response_length: int, default 3072
                 - api_retries: int, default 5
-            train_interceptor: Whether to include interceptor in training trajectories.
-                Set to False when using a fixed interceptor to exclude it from training.
+            interceptor_rollout_engine: (Legacy) Optional separate rollout engine for interceptor.
+            fixed_interceptor_config: (Legacy) Config dict for fixed interceptor endpoint.
+            train_interceptor: (Legacy) Whether to include interceptor in training.
             **kwargs: Additional arguments passed to parent.
         """
         from mage.envs.decrypto_v0 import raw_env
@@ -605,17 +609,36 @@ class DecryptoMageWorkflow(MageWorkflow):
             "interceptor": "decrypto_interceptor_turn_v0",
         }
 
-        self.train_interceptor = train_interceptor
+        # All available agents in decrypto
+        all_agents = ["encoder", "decoder", "interceptor"]
 
-        # Store fixed interceptor config for lazy initialization
-        # (OpenAIEngine with AsyncOpenAI client doesn't survive Ray pickling)
-        self._fixed_interceptor_config = fixed_interceptor_config
+        # Handle train_agents parameter
+        if train_agents is not None:
+            self.train_agents = set(train_agents)
+        elif not train_interceptor:
+            # Legacy: train_interceptor=False means train encoder and decoder only
+            self.train_agents = {"encoder", "decoder"}
+        else:
+            # Default: train all agents
+            self.train_agents = set(all_agents)
+
+        # Handle fixed endpoint config (new style takes precedence)
+        if fixed_endpoint_config is not None:
+            self._fixed_endpoint_config = fixed_endpoint_config
+        elif fixed_interceptor_config is not None:
+            # Legacy: use fixed_interceptor_config
+            self._fixed_endpoint_config = fixed_interceptor_config
+        else:
+            self._fixed_endpoint_config = None
+
+        # Legacy compatibility
+        self.train_interceptor = "interceptor" in self.train_agents
 
         # Build agent_rollout_engines dict for parent class
         agent_rollout_engines = {}
         if interceptor_rollout_engine is not None:
             agent_rollout_engines["interceptor"] = interceptor_rollout_engine
-        # Note: fixed interceptor engine is created lazily in _get_rollout_engine_for_agent
+        # Note: fixed engines are created lazily in _get_rollout_engine_for_agent
 
         env_config = PZEnvConfig(
             cls_or_func=raw_env,
@@ -638,18 +661,19 @@ class DecryptoMageWorkflow(MageWorkflow):
     def _get_rollout_engine_for_agent(self, agent_name: str):
         """Get the appropriate rollout engine for an agent.
 
-        Overrides parent to lazily create the fixed interceptor engine.
-        This is necessary because OpenAIEngine with AsyncOpenAI client
-        doesn't survive Ray pickling - we must create it fresh in each worker.
+        Overrides parent to lazily create fixed endpoint engines for agents
+        not in train_agents. This is necessary because OpenAIEngine with
+        AsyncOpenAI client doesn't survive Ray pickling - we must create it
+        fresh in each worker.
         """
-        # Check if we need to lazily create the fixed interceptor engine
-        if agent_name == "interceptor" and self._fixed_interceptor_config is not None:
-            if "interceptor" not in self.agent_rollout_engines:
+        # Check if we need to lazily create a fixed endpoint engine
+        if agent_name not in self.train_agents and self._fixed_endpoint_config is not None:
+            if agent_name not in self.agent_rollout_engines:
                 # Create the engine lazily (first time in this worker)
                 from transformers import AutoTokenizer
                 from rllm.engine.rollout.openai_engine import OpenAIEngine
 
-                config = self._fixed_interceptor_config
+                config = self._fixed_endpoint_config
                 tokenizer = AutoTokenizer.from_pretrained(config["model"])
                 fixed_engine = OpenAIEngine(
                     model=config["model"],
@@ -664,10 +688,10 @@ class DecryptoMageWorkflow(MageWorkflow):
                         "top_p": config.get("top_p", 0.95),
                     },
                 )
-                self.agent_rollout_engines["interceptor"] = fixed_engine
-                if not DecryptoMageWorkflow._interceptor_engine_logged:
-                    print(f"[DecryptoMageWorkflow] Created fixed OpenAIEngine for interceptor: {config['endpoint']}")
-                    DecryptoMageWorkflow._interceptor_engine_logged = True
+                self.agent_rollout_engines[agent_name] = fixed_engine
+                if agent_name not in DecryptoMageWorkflow._fixed_engine_logged:
+                    print(f"[DecryptoMageWorkflow] Created fixed OpenAIEngine for {agent_name}: {config['endpoint']}")
+                    DecryptoMageWorkflow._fixed_engine_logged.add(agent_name)
 
         return super()._get_rollout_engine_for_agent(agent_name)
 
@@ -717,12 +741,13 @@ class DecryptoMageWorkflow(MageWorkflow):
     def _build_trajectories_from_rounds(
         self, rounds: list, agent_traces: dict, task: dict
     ) -> dict[str, Trajectory]:
-        """Override to exclude interceptor from training trajectories when not training it."""
+        """Override to exclude non-trained agents from training trajectories."""
         # Build all trajectories using parent method
         trajectories = super()._build_trajectories_from_rounds(rounds, agent_traces, task)
 
-        # Remove interceptor trajectory if not training it
-        if not self.train_interceptor and "interceptor" in trajectories:
-            del trajectories["interceptor"]
+        # Remove trajectories for agents not being trained
+        agents_to_remove = [name for name in trajectories if name not in self.train_agents]
+        for agent_name in agents_to_remove:
+            del trajectories[agent_name]
 
         return trajectories

@@ -11,6 +11,7 @@ from overrides import override
 
 from mage.agents.lm_clients.lm_client import LMClient
 from mage.envs.common.msg_space import Message
+from rllm.workflows.workflow import TerminationEvent
 
 
 class RllmLMClient(LMClient):
@@ -108,6 +109,9 @@ class RllmLMClient(LMClient):
                 },
             )
 
+        except TerminationEvent:
+            # Re-raise TerminationEvent so the workflow can capture the termination reason
+            raise
         except Exception as e:
             # Store None for failed calls to keep indexing aligned
             self.model_outputs.append(None)

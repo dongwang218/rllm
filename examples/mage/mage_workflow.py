@@ -484,16 +484,29 @@ class MageWorkflow(Workflow):
         # Extract environment arguments from task (customizable)
         env_additional_args = self._get_env_additional_args(task)
 
-        # Run the mage Arena rollout
-        mage_results = await self._arena.multiagent_rollout(
-            env_additional_args=env_additional_args,
-            expand_size=1,
-            metadata={"task_id": uid, "data_source": task.get("data_source", "")},
-        )
+        try:
+            # Run the mage Arena rollout
+            mage_results = await self._arena.multiagent_rollout(
+                env_additional_args=env_additional_args,
+                expand_size=1,
+                metadata={"task_id": uid, "data_source": task.get("data_source", "")},
+            )
 
-        # Convert the mage result to rllm Episode format
-        mage_result = mage_results[0]
-        episode = self._convert_mage_result_to_episode(mage_result, task, uid)
+            # Convert the mage result to rllm Episode format
+            mage_result = mage_results[0]
+            episode = self._convert_mage_result_to_episode(mage_result, task, uid)
+
+        except TerminationEvent as e:
+            # Handle TerminationEvent (e.g., MAX_PROMPT_LENGTH_EXCEEDED)
+            # Create an episode with the termination reason from the exception
+            episode = Episode(
+                id=uid,
+                task=task,
+                trajectories=[],
+                termination_reason=e.reason,
+                metrics={"reward": 0.0, "terminated_early": True},
+            )
+            mage_result = {}
 
         # Store episode to SQLite for offline observation (if trace_db_path is set)
         self._store_episode_to_db(episode, mage_result)

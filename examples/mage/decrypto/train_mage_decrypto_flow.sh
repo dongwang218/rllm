@@ -5,6 +5,9 @@ MATRIX_CLUSTER_ID=${1:-mage}
 INTERCEPTOR_APPNAME=${2:-4B}
 NUM_TRAIN_NODE=${3:-4}
 TRACE_DB_PATH=${4:-$(pwd)/mage-decrypto-traces.db}
+BATCH_DB_PATH=${5:-$(pwd)/training-batches.db}
+
+CHECKPOINT_PATH=$(pwd)/checkpoints # /checkpoint/sage/cerebro/mwm_online_rl/checkpoints
 
 echo "Fetching cluster info for: $MATRIX_CLUSTER_ID"
 
@@ -40,6 +43,7 @@ fi
 echo "  INTERCEPTOR_MODEL: $INTERCEPTOR_MODEL"
 echo "  INTERCEPTOR_ENDPOINT: $INTERCEPTOR_ENDPOINT"
 echo "  TRACE_DB_PATH: $TRACE_DB_PATH"
+echo "  BATCH_DB_PATH: $BATCH_DB_PATH"
 
 rm -rf $TRACE_DB_PATH
 
@@ -116,7 +120,7 @@ JOB_ID=$(ray job submit --address="$RAY_ADDRESS" \
     trainer.logger=['console','wandb'] \
     trainer.project_name='mage-decrypto' \
     trainer.experiment_name='decrypto-qwen3-4b' \
-    trainer.default_local_dir=/checkpoint/sage/cerebro/mwm_online_rl/checkpoints \
+    trainer.default_local_dir="$CHECKPOINT_PATH" \
     trainer.val_before_train=True \
     trainer.n_gpus_per_node=8 \
     trainer.nnodes=$NUM_TRAIN_NODE \
@@ -127,7 +131,10 @@ JOB_ID=$(ray job submit --address="$RAY_ADDRESS" \
     rllm.workflow.use_workflow=True \
     +mage.interceptor.endpoint="$INTERCEPTOR_ENDPOINT" \
     +mage.interceptor.model="$INTERCEPTOR_MODEL" \
-    +mage.trace_db_path="$TRACE_DB_PATH")
+    +mage.trace_db_path="$TRACE_DB_PATH" \
+    rllm.batch_store.enable=True \
+    rllm.batch_store.path="$BATCH_DB_PATH"
+    )
 
 # pkill -9 -f 'ray::WorkerDict'
 

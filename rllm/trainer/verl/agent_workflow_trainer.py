@@ -61,6 +61,17 @@ class AgentWorkflowPPOTrainer(RayPPOTrainer):
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
         self._thread.start()
 
+        # Initialize batch store if enabled
+        self.batch_store = None
+        if self.config.rllm.get("batch_store", {}).get("enable", False):
+            from rllm.utils.batch_store import BatchStore
+            batch_config = self.config.rllm.batch_store
+            self.batch_store = BatchStore(
+                db_path=batch_config.path,
+                sample_rate=batch_config.get("sample_rate", 0.1),
+                random_seed=batch_config.get("random_seed", None),
+            )
+
     def _validate_config(self):
         assert self.workflow_class is not None, "workflow_class is required for agent workflow trainer"
         assert self.config.actor_rollout_ref.hybrid_engine is True, "Only hybrid engine is supported"
@@ -428,6 +439,15 @@ class AgentWorkflowPPOTrainer(RayPPOTrainer):
                             for idx in sample_indices:
                                 self.visualize_trajectory_last_step(batch, sample_idx=idx, max_samples=1)
 
+                        # Log batch to store if enabled
+                        if self.batch_store is not None:
+                            self.batch_store.log_batch(
+                                batch=batch,
+                                step=self.global_steps,
+                                epoch=epoch,
+                                mode="train",
+                            )
+
                 with marked_timer("stop_profile", timing_raw):
                     self._stop_profiling(do_profile)
 
@@ -660,6 +680,9 @@ class AgentWorkflowPPOTrainer(RayPPOTrainer):
 
     def shutdown(self):
         """A cleanup method to gracefully stop the background event loop."""
+        if hasattr(self, "batch_store") and self.batch_store is not None:
+            self.batch_store.close()
+            self.batch_store = None
         if hasattr(self, "agent_execution_engine") and self.agent_execution_engine is not None:
             self.agent_execution_engine.shutdown()
             self.agent_execution_engine = None

@@ -1,15 +1,13 @@
 """
 Batch logging utility for storing training batches to SQLite for offline analysis.
 
-This allows you to:
-1. Understand advantage calculation across episodes
-2. Analyze whether batches contain partial trajectories
-3. Debug training data issues
+This stores human-readable decoded text and key metrics like visualize_trajectories,
+making it easy to debug and analyze training data.
 
 Usage:
-    from rllm.sdk.store.batch_store import BatchStore
+    from rllm.utils.batch_store import BatchStore
 
-    batch_store = BatchStore(db_path="training-batches.db", sample_rate=0.1)
+    batch_store = BatchStore(db_path="training-batches.db", tokenizer=tokenizer, sample_rate=0.1)
     batch_store.log_batch(batch, step=global_step, epoch=epoch)
 """
 
@@ -23,11 +21,11 @@ from pathlib import Path
 from queue import Empty, Queue
 from typing import Any
 
-import numpy as np
-
 
 def _convert_to_serializable(obj: Any) -> Any:
     """Convert numpy/torch objects to JSON-serializable types."""
+    import numpy as np
+
     if obj is None:
         return None
     if isinstance(obj, np.ndarray):
@@ -48,11 +46,12 @@ def _convert_to_serializable(obj: Any) -> Any:
 
 
 class BatchStore:
-    """Store for logging training batches to SQLite with downsampling support."""
+    """Store for logging training batches to SQLite with human-readable decoded text."""
 
     def __init__(
         self,
         db_path: str,
+        tokenizer=None,
         sample_rate: float = 1.0,
         random_seed: int | None = None,
         max_queue_size: int = 100,
@@ -62,11 +61,13 @@ class BatchStore:
 
         Args:
             db_path: Path to SQLite database file.
+            tokenizer: Tokenizer for decoding tokens to text. Required for human-readable output.
             sample_rate: Fraction of batches to log (0.0 to 1.0). Default logs all.
             random_seed: Random seed for sampling. If None, uses current time.
             max_queue_size: Maximum number of batches to queue before blocking.
         """
         self.db_path = Path(db_path).expanduser()
+        self.tokenizer = tokenizer
         self.sample_rate = sample_rate
         self.rng = random.Random(random_seed if random_seed is not None else time.time())
 
@@ -272,39 +273,202 @@ class BatchStore:
             return False
 
     def _extract_batch_data(self, batch) -> dict:
-        """Extract all relevant data from a DataProto batch."""
-        data = {
-            "tensor_batch": {},
-            "non_tensor_batch": {},
-            "meta_info": {},
-        }
+        """Extract human-readable data from a DataProto batch, similar to visualize_trajectories."""
+        samples = []
 
-        # Extract tensor batch (convert to lists for JSON)
-        # Use 'is not None' instead of truthy check since TensorDict doesn't support bool conversion
-        if hasattr(batch, "batch") and batch.batch is not None:
-            for key, value in batch.batch.items():
+        # Get batch components
+        tensor_batch = getattr(batch, "batch", None)
+        non_tensor_batch = getattr(batch, "non_tensor_batch", None) or {}
+
+        if tensor_batch is None:
+            return {"samples": samples, "error": "No tensor batch found"}
+
+        # Extract tensors
+        prompts = tensor_batch.get("prompts")
+        responses = tensor_batch.get("responses")
+        attention_mask = tensor_batch.get("attention_mask")
+        response_mask = tensor_batch.get("response_mask")  # Loss mask
+        token_level_scores = tensor_batch.get("token_level_scores")
+        advantages = tensor_batch.get("advantages")  # Advantage values for training
+
+        if prompts is None or responses is None:
+            return {"samples": samples, "error": "Missing prompts or responses"}
+
+        batch_size = prompts.shape[0]
+        prompt_len = prompts.shape[1]
+        resp_len = responses.shape[1]
+
+        # Split attention mask into prompt and response parts
+        if attention_mask is not None:
+            prompt_attn_mask = attention_mask[:, :prompt_len]
+            response_attn_mask = attention_mask[:, -resp_len:]
+        else:
+            prompt_attn_mask = None
+            response_attn_mask = None
+
+        # Extract non-tensor metadata arrays
+        episode_ids = non_tensor_batch.get("episode_ids", [None] * batch_size)
+        trajectory_ids = non_tensor_batch.get("trajectory_ids", [None] * batch_size)
+        step_ids = non_tensor_batch.get("step_ids", [None] * batch_size)
+        uid = non_tensor_batch.get("uid", [None] * batch_size)
+        is_correct_arr = non_tensor_batch.get("is_correct", [None] * batch_size)
+        termination_reasons = non_tensor_batch.get("termination_reasons", [None] * batch_size)
+        step_nums = non_tensor_batch.get("step_nums", [None] * batch_size)
+        is_last_step = non_tensor_batch.get("is_last_step", [None] * batch_size)
+        metrics_arr = non_tensor_batch.get("metrics", [None] * batch_size)
+        is_valid_arr = non_tensor_batch.get("is_valid", [None] * batch_size)
+        is_pad_step_arr = non_tensor_batch.get("is_pad_step", [None] * batch_size)
+
+        # Extract reward tensors
+        traj_rewards = tensor_batch.get("traj_rewards")
+        step_rewards = tensor_batch.get("step_rewards")
+        token_level_rewards = tensor_batch.get("token_level_rewards")
+
+        for idx in range(batch_size):
+            # Determine if this is a complete trajectory based on termination reason
+            term_reason = _convert_to_serializable(termination_reasons[idx]) if idx < len(termination_reasons) else None
+            is_complete = term_reason == "env_done" if term_reason else None
+
+            sample = {
+                "index": idx,
+                "episode_id": _convert_to_serializable(episode_ids[idx]) if idx < len(episode_ids) else None,
+                "trajectory_id": _convert_to_serializable(trajectory_ids[idx]) if idx < len(trajectory_ids) else None,
+                "step_id": _convert_to_serializable(step_ids[idx]) if idx < len(step_ids) else None,
+                "uid": _convert_to_serializable(uid[idx]) if idx < len(uid) else None,
+                "is_correct": _convert_to_serializable(is_correct_arr[idx]) if idx < len(is_correct_arr) else None,
+                "termination_reason": term_reason,
+                "is_complete": is_complete,  # True if env_done, False if truncated/timeout/error
+                "step_num": _convert_to_serializable(step_nums[idx]) if idx < len(step_nums) else None,
+                "is_last_step": _convert_to_serializable(is_last_step[idx]) if idx < len(is_last_step) else None,
+                "is_valid": _convert_to_serializable(is_valid_arr[idx]) if idx < len(is_valid_arr) else None,
+                "is_pad_step": _convert_to_serializable(is_pad_step_arr[idx]) if idx < len(is_pad_step_arr) else None,
+                "metrics": _convert_to_serializable(metrics_arr[idx]) if idx < len(metrics_arr) else None,
+            }
+
+            # Decode prompt text
+            if self.tokenizer is not None:
                 try:
-                    data["tensor_batch"][key] = _convert_to_serializable(value)
+                    prompt_tokens = prompts[idx]
+                    if prompt_attn_mask is not None:
+                        # Only decode valid tokens (where attention mask is 1)
+                        valid_mask = prompt_attn_mask[idx].bool()
+                        valid_tokens = [t.item() for t, v in zip(prompt_tokens, valid_mask) if v]
+                    else:
+                        valid_tokens = [t.item() for t in prompt_tokens]
+                    sample["prompt"] = self.tokenizer.decode(valid_tokens, skip_special_tokens=False)
                 except Exception as e:
-                    data["tensor_batch"][key] = f"<serialization error: {e}>"
+                    sample["prompt"] = f"<decode error: {e}>"
 
-        # Extract non-tensor batch
-        if hasattr(batch, "non_tensor_batch") and batch.non_tensor_batch is not None:
-            for key, value in batch.non_tensor_batch.items():
+                # Decode response text
                 try:
-                    data["non_tensor_batch"][key] = _convert_to_serializable(value)
+                    resp_tokens = responses[idx]
+                    if response_attn_mask is not None:
+                        valid_mask = response_attn_mask[idx].bool()
+                        valid_tokens = [t.item() for t, v in zip(resp_tokens, valid_mask) if v]
+                    else:
+                        valid_tokens = [t.item() for t in resp_tokens]
+                    sample["response"] = self.tokenizer.decode(valid_tokens, skip_special_tokens=False)
                 except Exception as e:
-                    data["non_tensor_batch"][key] = f"<serialization error: {e}>"
+                    sample["response"] = f"<decode error: {e}>"
+            else:
+                sample["prompt"] = "<no tokenizer provided>"
+                sample["response"] = "<no tokenizer provided>"
 
-        # Extract meta info
-        if hasattr(batch, "meta_info") and batch.meta_info is not None:
-            for key, value in batch.meta_info.items():
+            # Extract reward info
+            if token_level_scores is not None:
                 try:
-                    data["meta_info"][key] = _convert_to_serializable(value)
+                    scores = token_level_scores[idx]
+                    # Find non-zero reward (usually at last token)
+                    reward_val = 0.0
+                    if response_attn_mask is not None:
+                        valid_indices = [i for i, v in enumerate(response_attn_mask[idx].tolist()) if v]
+                        for i in valid_indices:
+                            val = float(scores[i].item()) if hasattr(scores[i], "item") else float(scores[i])
+                            if abs(val) > 1e-9:
+                                reward_val = val
+                        # Fallback to last valid token
+                        if reward_val == 0.0 and valid_indices:
+                            reward_val = float(scores[valid_indices[-1]].item()) if hasattr(scores[valid_indices[-1]], "item") else float(scores[valid_indices[-1]])
+                    sample["reward"] = reward_val
                 except Exception as e:
-                    data["meta_info"][key] = f"<serialization error: {e}>"
+                    sample["reward"] = f"<error: {e}>"
+            else:
+                sample["reward"] = None
 
-        return data
+            # Extract loss mask info (how many tokens are in loss)
+            if response_mask is not None:
+                try:
+                    mask = response_mask[idx]
+                    num_loss_tokens = int(mask.sum().item()) if hasattr(mask.sum(), "item") else int(mask.sum())
+                    total_resp_tokens = len([1 for v in (response_attn_mask[idx] if response_attn_mask is not None else mask) if v])
+                    sample["loss_token_count"] = num_loss_tokens
+                    sample["response_token_count"] = total_resp_tokens
+                except Exception as e:
+                    sample["loss_token_count"] = f"<error: {e}>"
+
+            # Extract advantage (first valid token's advantage - GRPO broadcasts same value to all tokens)
+            if advantages is not None:
+                try:
+                    adv = advantages[idx]
+                    if response_mask is not None:
+                        mask = response_mask[idx]
+                        valid_indices = mask.nonzero(as_tuple=True)[0]
+                        if len(valid_indices) > 0:
+                            # Just take first valid token's advantage (GRPO broadcasts same value)
+                            first_valid_adv = float(adv[valid_indices[0]].item())
+                        else:
+                            first_valid_adv = 0.0
+                    else:
+                        first_valid_adv = float(adv[0].item())
+                    sample["advantage"] = first_valid_adv
+                except Exception as e:
+                    sample["advantage"] = f"<error: {e}>"
+            else:
+                sample["advantage"] = None
+
+            # Extract traj_rewards (sum over response)
+            if traj_rewards is not None:
+                try:
+                    tr = traj_rewards[idx]
+                    sample["traj_reward"] = float(tr.sum().item()) if hasattr(tr, "sum") else float(tr)
+                except Exception as e:
+                    sample["traj_reward"] = f"<error: {e}>"
+            else:
+                sample["traj_reward"] = None
+
+            # Extract step_rewards (sum over response)
+            if step_rewards is not None:
+                try:
+                    sr = step_rewards[idx]
+                    sample["step_reward"] = float(sr.sum().item()) if hasattr(sr, "sum") else float(sr)
+                except Exception as e:
+                    sample["step_reward"] = f"<error: {e}>"
+            else:
+                sample["step_reward"] = None
+
+            # Extract token_level_scores (sum over response)
+            if token_level_scores is not None:
+                try:
+                    tls = token_level_scores[idx]
+                    sample["token_level_score_sum"] = float(tls.sum().item()) if hasattr(tls, "sum") else float(tls)
+                except Exception as e:
+                    sample["token_level_score_sum"] = f"<error: {e}>"
+            else:
+                sample["token_level_score_sum"] = None
+
+            # Extract token_level_rewards (sum over response)
+            if token_level_rewards is not None:
+                try:
+                    tlr = token_level_rewards[idx]
+                    sample["token_level_reward_sum"] = float(tlr.sum().item()) if hasattr(tlr, "sum") else float(tlr)
+                except Exception as e:
+                    sample["token_level_reward_sum"] = f"<error: {e}>"
+            else:
+                sample["token_level_reward_sum"] = None
+
+            samples.append(sample)
+
+        return {"samples": samples}
 
     def flush(self, timeout: float = 30.0) -> bool:
         """

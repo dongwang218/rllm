@@ -68,6 +68,7 @@ class AgentWorkflowPPOTrainer(RayPPOTrainer):
             batch_config = self.config.rllm.batch_store
             self.batch_store = BatchStore(
                 db_path=batch_config.path,
+                tokenizer=self.tokenizer,
                 sample_rate=batch_config.get("sample_rate", 0.1),
                 random_seed=batch_config.get("random_seed", None),
             )

@@ -65,7 +65,7 @@ rllm:
   batch_store:
     enable: False
     path: ~/.rllm/training-batches.db
-    sample_rate: 0.1  # Log 10% of batches by default
+    sample_rate: 1.0  # Log 10% of batches by default
     random_seed: null  # Use current time if null
   sdk:
     store:

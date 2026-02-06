@@ -319,8 +319,37 @@ def format_batch_readable(row) -> dict:
         "metadata": metadata,
     }
 
-    # Include key fields from data
-    if "non_tensor_batch" in data:
+    # New format: samples array with decoded text
+    if "samples" in data:
+        samples = data["samples"]
+        result["samples"] = samples
+
+        # Compute summary statistics
+        if samples:
+            complete_count = sum(1 for s in samples if s.get("is_complete") is True)
+            correct_count = sum(1 for s in samples if s.get("is_correct") is True)
+            advantages = [s.get("advantage") for s in samples if isinstance(s.get("advantage"), (int, float))]
+            rewards = [s.get("reward") for s in samples if isinstance(s.get("reward"), (int, float))]
+
+            result["summary"] = {
+                "total_samples": len(samples),
+                "complete_trajectories": complete_count,
+                "partial_trajectories": len(samples) - complete_count,
+                "correct_count": correct_count,
+                "accuracy": correct_count / len(samples) if samples else 0,
+                "mean_advantage": sum(advantages) / len(advantages) if advantages else None,
+                "mean_reward": sum(rewards) / len(rewards) if rewards else None,
+            }
+
+            # Group by termination reason
+            termination_counts = {}
+            for s in samples:
+                tr = s.get("termination_reason", "unknown")
+                termination_counts[tr] = termination_counts.get(tr, 0) + 1
+            result["summary"]["termination_counts"] = termination_counts
+
+    # Legacy format: tensor_batch and non_tensor_batch
+    elif "non_tensor_batch" in data:
         ntb = data["non_tensor_batch"]
         result["episode_ids"] = ntb.get("episode_ids")
         result["trajectory_ids"] = ntb.get("trajectory_ids")
@@ -330,14 +359,12 @@ def format_batch_readable(row) -> dict:
         result["termination_reasons"] = ntb.get("termination_reasons")
         result["metrics"] = ntb.get("metrics")
 
-    if "tensor_batch" in data:
-        tb = data["tensor_batch"]
-        result["advantages"] = tb.get("advantages")
-        result["step_rewards"] = tb.get("step_rewards")
-        result["traj_rewards"] = tb.get("traj_rewards")
-        result["returns"] = tb.get("returns")
-        # Optionally include full tensor data (can be large)
-        # result["full_tensor_batch"] = tb
+        if "tensor_batch" in data:
+            tb = data["tensor_batch"]
+            result["advantages"] = tb.get("advantages")
+            result["step_rewards"] = tb.get("step_rewards")
+            result["traj_rewards"] = tb.get("traj_rewards")
+            result["returns"] = tb.get("returns")
 
     return result
 
@@ -458,6 +485,38 @@ def main():
             print(f"  Total batches: {len(results)}")
             print(f"  Total samples: {total_samples}")
             print(f"  Total episodes: {total_episodes}")
+
+            # Aggregate summary statistics from new format
+            all_complete = 0
+            all_partial = 0
+            all_correct = 0
+            all_advantages = []
+            all_rewards = []
+            all_termination_counts = {}
+
+            for b in results:
+                summary = b.get("summary", {})
+                if summary:
+                    all_complete += summary.get("complete_trajectories", 0)
+                    all_partial += summary.get("partial_trajectories", 0)
+                    all_correct += summary.get("correct_count", 0)
+                    if summary.get("mean_advantage") is not None:
+                        all_advantages.append(summary["mean_advantage"])
+                    if summary.get("mean_reward") is not None:
+                        all_rewards.append(summary["mean_reward"])
+                    for tr, cnt in summary.get("termination_counts", {}).items():
+                        all_termination_counts[tr] = all_termination_counts.get(tr, 0) + cnt
+
+            if all_complete + all_partial > 0:
+                print(f"  Complete trajectories: {all_complete}")
+                print(f"  Partial trajectories: {all_partial}")
+                print(f"  Correct: {all_correct} ({100*all_correct/total_samples:.1f}%)" if total_samples > 0 else "")
+                if all_advantages:
+                    print(f"  Mean advantage: {sum(all_advantages)/len(all_advantages):.4f}")
+                if all_rewards:
+                    print(f"  Mean reward: {sum(all_rewards)/len(all_rewards):.4f}")
+                if all_termination_counts:
+                    print(f"  Termination reasons: {all_termination_counts}")
 
         # Write output
         indent = None if args.compact else 2

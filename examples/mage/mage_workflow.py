@@ -368,6 +368,55 @@ class MageWorkflow(Workflow):
 
         return trajectories
 
+    def _build_partial_trajectories_from_clients(self, task: dict) -> list[Trajectory]:
+        """Build partial trajectories from stored model outputs when termination occurs early.
+
+        This method is used when a TerminationEvent is raised (e.g., MAX_PROMPT_LENGTH_EXCEEDED,
+        MAX_RESPONSE_LENGTH_EXCEEDED) to preserve the partial trajectory data for logging.
+
+        Args:
+            task: Task dictionary.
+
+        Returns:
+            List of Trajectory objects with partial data from each agent's LM client.
+        """
+        trajectories = []
+
+        for agent_name, lm_client in self._lm_clients.items():
+            traj = Trajectory(name=agent_name, task=task)
+            model_outputs = lm_client.get_all_model_outputs()
+
+            for model_output in model_outputs:
+                if model_output is None:
+                    continue
+
+                # Build step from model output
+                # Note: We don't have full chat_completions or observation from mage,
+                # but we can still preserve the model output for training
+                action_content = model_output.content if hasattr(model_output, "content") else ""
+                thought = model_output.reasoning if hasattr(model_output, "reasoning") else ""
+
+                step = Step(
+                    chat_completions=[],  # Not available without mage rounds
+                    model_response="",
+                    action=action_content,
+                    thought=thought,
+                    model_output=model_output,
+                    observation="",  # Not available without mage rounds
+                    reward=0.0,
+                    done=False,
+                    info={},
+                )
+                traj.steps.append(step)
+
+            # Mark last step as done if there are any steps
+            if traj.steps:
+                traj.steps[-1].done = True
+
+            trajectories.append(traj)
+
+        return trajectories
+
     def _compute_agent_rewards(self, metrics: dict, env_reward: float) -> dict[str, float]:
         """Compute per-agent rewards from environment reward.
 
@@ -497,16 +546,19 @@ class MageWorkflow(Workflow):
             episode = self._convert_mage_result_to_episode(mage_result, task, uid)
 
         except TerminationEvent as e:
-            # Handle TerminationEvent (e.g., MAX_PROMPT_LENGTH_EXCEEDED)
-            # Create an episode with the termination reason from the exception
+            # Handle TerminationEvent (e.g., MAX_PROMPT_LENGTH_EXCEEDED, MAX_RESPONSE_LENGTH_EXCEEDED)
+            # Build partial trajectories from stored model outputs to preserve data for logging
+            partial_trajectories = self._build_partial_trajectories_from_clients(task)
+
+            # Create an episode with the termination reason and partial trajectories
             episode = Episode(
                 id=uid,
                 task=task,
-                trajectories=[],
+                trajectories=partial_trajectories,
                 termination_reason=e.reason,
                 metrics={"reward": 0.0, "terminated_early": True},
             )
-            mage_result = {}
+            mage_result = {"partial": True, "termination_reason": e.reason.value}
 
         # Store episode to SQLite for offline observation (if trace_db_path is set)
         self._store_episode_to_db(episode, mage_result)

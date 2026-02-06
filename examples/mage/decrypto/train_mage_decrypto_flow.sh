@@ -9,7 +9,8 @@ EXP_PREFIX=${5:-decrypto-qwen3-4b}
 
 # Build experiment name from train_agents (replace commas with dashes)
 TRAIN_AGENTS_SLUG=$(echo "$TRAIN_AGENTS" | tr ',' '-')
-EXP_NAME="${EXP_PREFIX}-${TRAIN_AGENTS_SLUG}"
+DATETIME_STR=$(date +"%Y%m%d-%H%M%S")
+EXP_NAME="${EXP_PREFIX}-${TRAIN_AGENTS_SLUG}-${DATETIME_STR}"
 
 OUTDIR="/checkpoint/sage/cerebro/mwm_online_rl/${EXP_NAME}"
 
@@ -68,7 +69,7 @@ rm -rf $TRACE_DB_PATH
 RUNTIME_ENV_JSON=$(cat <<EOF
 {
   "working_dir": ".",
-  "excludes": ["*.db", "*/logs/", "*/outputs/", "*/wandb/", "*/checkpoints/"],
+  "excludes": ["*.json", "*.db", "*/logs/", "*/outputs/", "*/wandb/", "*/checkpoints/"],
   "env_vars": {
     "PYTHONPATH": "/home/dongwang/workspace/github/rl/mage/src:$PYTHONPATH",
     "WANDB_ENTITY": "sage-mwm"

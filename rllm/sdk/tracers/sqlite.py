@@ -444,6 +444,12 @@ class SqliteTracer:
         except asyncio.TimeoutError:
             logger.warning(f"Flush timeout after {timeout}s, queue still has {self._store_queue.qsize()} items")
             return False
+        except RuntimeError as e:
+            # Silently ignore shutdown-related errors - these are expected during interpreter shutdown
+            if "cannot schedule new futures" in str(e) or "shutdown" in str(e).lower():
+                return False
+            logger.exception(f"Flush failed with error: {e}")
+            return False
         except Exception as e:
             logger.exception(f"Flush failed with error: {e}")
             return False

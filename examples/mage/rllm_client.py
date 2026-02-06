@@ -11,7 +11,7 @@ from overrides import override
 
 from mage.agents.lm_clients.lm_client import LMClient
 from mage.envs.common.msg_space import Message
-from rllm.workflows.workflow import TerminationEvent
+from rllm.workflows.workflow import TerminationEvent, TerminationReason
 
 
 class RllmLMClient(LMClient):
@@ -94,6 +94,10 @@ class RllmLMClient(LMClient):
 
             # Store the model output for trajectory construction (preserves token IDs)
             self.model_outputs.append(model_output)
+
+            # Check if response was truncated due to max length
+            if getattr(model_output, "finish_reason", None) == "length":
+                raise TerminationEvent(TerminationReason.MAX_RESPONSE_LENGTH_EXCEEDED)
 
             # Extract the response text
             response_text = model_output.text if hasattr(model_output, "text") else str(model_output)

@@ -344,10 +344,18 @@ class AgentWorkflowPPOTrainer(RayPPOTrainer):
                             batch = batch.union(values)
 
                     with marked_timer("adv", timing_raw, color="brown"):
-                        # step_ids is safe to always use for advantage computation
-                        # if we're not using computing advantages stepwise (i.e., for cumulative agents or single turn workflows)
-                        # then step_ids == trajectory_ids
-                        batch.non_tensor_batch["uid"] = batch.non_tensor_batch["step_ids"]
+                        # Set uid for GRPO grouping. Different modes require different grouping:
+                        # - broadcast mode: Use trajectory_ids so all rollouts of the same trajectory
+                        #   are normalized together. This is critical because different rollouts may have
+                        #   different numbers of steps (e.g., episode:0 has 5 steps, episode:1 has 3 steps),
+                        #   causing their last steps to have different step_ids (step4 vs step2).
+                        #   Without this fix, they end up in separate GRPO groups with incorrect advantages.
+                        # - per_step mode: Use step_ids since each step can have different rewards
+                        # - stepwise disabled: step_ids == trajectory_ids, so either works
+                        if self.config.rllm.stepwise_advantage.enable and self.config.rllm.stepwise_advantage.mode == "broadcast":
+                            batch.non_tensor_batch["uid"] = batch.non_tensor_batch["trajectory_ids"]
+                        else:
+                            batch.non_tensor_batch["uid"] = batch.non_tensor_batch["step_ids"]
 
                         if self.config.rllm.stepwise_advantage.enable and self.config.rllm.stepwise_advantage.mode == "per_step":
                             batch.batch["token_level_scores"] = batch.batch["step_rewards"]

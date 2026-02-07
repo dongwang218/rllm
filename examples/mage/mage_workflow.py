@@ -621,10 +621,6 @@ class DecryptoMageWorkflow(MageWorkflow):
         prompt_library: str = "decrypto.json",
         train_agents: list[str] | None = None,
         fixed_endpoint_config: dict | None = None,
-        # Legacy parameters for backwards compatibility
-        interceptor_rollout_engine=None,
-        fixed_interceptor_config: dict | None = None,
-        train_interceptor: bool = True,
         **kwargs,
     ):
         """Initialize DecryptoMageWorkflow.
@@ -633,8 +629,7 @@ class DecryptoMageWorkflow(MageWorkflow):
             max_turns: Maximum number of turns in the game (default 5).
             prompt_library: Name of the prompt library file for decrypto.
             train_agents: List of agent names to train, e.g. ["encoder", "decoder"].
-                Agents not in this list use the fixed endpoint. If None, defaults to
-                all agents or uses legacy train_interceptor logic.
+                Agents not in this list use the fixed endpoint. If None, trains all agents.
             fixed_endpoint_config: Config dict for fixed endpoint used by non-trained agents.
                 Keys:
                 - endpoint: str, e.g. "http://localhost:8000/v1"
@@ -645,9 +640,6 @@ class DecryptoMageWorkflow(MageWorkflow):
                 - max_prompt_length: int, default 10240
                 - max_response_length: int, default 3072
                 - api_retries: int, default 5
-            interceptor_rollout_engine: (Legacy) Optional separate rollout engine for interceptor.
-            fixed_interceptor_config: (Legacy) Config dict for fixed interceptor endpoint.
-            train_interceptor: (Legacy) Whether to include interceptor in training.
             **kwargs: Additional arguments passed to parent.
         """
         from mage.envs.decrypto_v0 import raw_env
@@ -667,30 +659,12 @@ class DecryptoMageWorkflow(MageWorkflow):
         # Handle train_agents parameter
         if train_agents is not None:
             self.train_agents = set(train_agents)
-        elif not train_interceptor:
-            # Legacy: train_interceptor=False means train encoder and decoder only
-            self.train_agents = {"encoder", "decoder"}
         else:
             # Default: train all agents
             self.train_agents = set(all_agents)
 
-        # Handle fixed endpoint config (new style takes precedence)
-        if fixed_endpoint_config is not None:
-            self._fixed_endpoint_config = fixed_endpoint_config
-        elif fixed_interceptor_config is not None:
-            # Legacy: use fixed_interceptor_config
-            self._fixed_endpoint_config = fixed_interceptor_config
-        else:
-            self._fixed_endpoint_config = None
-
-        # Legacy compatibility
-        self.train_interceptor = "interceptor" in self.train_agents
-
-        # Build agent_rollout_engines dict for parent class
-        agent_rollout_engines = {}
-        if interceptor_rollout_engine is not None:
-            agent_rollout_engines["interceptor"] = interceptor_rollout_engine
-        # Note: fixed engines are created lazily in _get_rollout_engine_for_agent
+        # Store fixed endpoint config for lazy engine creation
+        self._fixed_endpoint_config = fixed_endpoint_config
 
         env_config = PZEnvConfig(
             cls_or_func=raw_env,
@@ -706,7 +680,6 @@ class DecryptoMageWorkflow(MageWorkflow):
                 "decoder": "decrypto_decoder_v0",
                 "interceptor": "decrypto_interceptor_v0",
             },
-            agent_rollout_engines=agent_rollout_engines,
             **kwargs,
         )
 
@@ -828,3 +801,15 @@ class DecryptoMageWorkflow(MageWorkflow):
             pass
 
         return episode
+
+    def _build_partial_trajectories_from_clients(self, task: dict) -> list[Trajectory]:
+        """Override to exclude non-trained agents from partial trajectories.
+
+        This ensures that when a TerminationEvent is raised (e.g., MAX_RESPONSE_LENGTH_EXCEEDED),
+        only trajectories for trained agents are included in training.
+        """
+        # Get all partial trajectories from parent
+        all_trajectories = super()._build_partial_trajectories_from_clients(task)
+
+        # Filter to only include trained agents
+        return [traj for traj in all_trajectories if traj.name in self.train_agents]

@@ -52,6 +52,16 @@ rllm:
     normalize_by_steps: False
   compact_filtering:
     enable: False
+    # filter_before_advantage: When True, invalid samples are excluded BEFORE advantage computation,
+    # meaning they won't affect GRPO normalization (mean/std calculation).
+    # This is important when rewards can be both positive and negative:
+    # - Invalid samples typically have 0 reward (no task completion signal)
+    # - If valid samples have rewards like [-1, +1, +2] and invalid samples have [0, 0],
+    #   including invalid samples shifts the mean from 0.67 to 0.4, biasing advantages
+    # - With filter_before_advantage=True, only valid samples are used for normalization,
+    #   giving more accurate relative advantages between successful/failed completions
+    # Default False preserves backward compatibility (filter after advantage).
+    filter_before_advantage: False
     mask_max_prompt_length_exceeded: True
     mask_max_response_length_exceeded: True
     mask_env_done: False

@@ -126,7 +126,12 @@ JOB_ID=$(ray job submit --address="$RAY_ADDRESS" \
     actor_rollout_ref.rollout.val_kwargs.top_p=1.0 \
     actor_rollout_ref.ref.fsdp_config.param_offload=True \
     algorithm.adv_estimator=grpo \
-    rllm.compact_filtering.enable=False \
+    \
+    `# Compact filtering: exclude invalid samples (timeout, length exceeded) from training.` \
+    `# filter_before_advantage=True ensures they don't affect GRPO normalization,` \
+    `# which is important when rewards can be positive/negative (invalid samples have 0 reward).` \
+    rllm.compact_filtering.enable=True \
+    rllm.compact_filtering.filter_before_advantage=True \
     rllm.compact_filtering.mask_max_prompt_length_exceeded=True \
     rllm.compact_filtering.mask_max_response_length_exceeded=True \
     rllm.compact_filtering.mask_max_turns_exceeded=False \

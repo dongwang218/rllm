@@ -307,7 +307,12 @@ class BatchStore:
             response_attn_mask = None
 
         # Extract non-tensor metadata arrays
-        episode_ids = non_tensor_batch.get("episode_ids", [None] * batch_size)
+        # Handle both AgentWorkflowPPOTrainer (episode_ids, trajectory_ids) and
+        # AgentPPOTrainer (idxs, step_ids) field naming conventions
+        episode_ids = non_tensor_batch.get("episode_ids", None)
+        if episode_ids is None:
+            # Fall back to idxs for AgentPPOTrainer compatibility
+            episode_ids = non_tensor_batch.get("idxs", [None] * batch_size)
         trajectory_ids = non_tensor_batch.get("trajectory_ids", [None] * batch_size)
         step_ids = non_tensor_batch.get("step_ids", [None] * batch_size)
         uid = non_tensor_batch.get("uid", [None] * batch_size)

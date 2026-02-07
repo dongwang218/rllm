@@ -59,6 +59,19 @@ class AgentPPOTrainer(RayPPOTrainer):
         else:
             print("Using trajectory-level advantage, max_prompt_length and max_response_length will be applied episode-wise")
 
+        # Initialize batch store if enabled
+        self.batch_store = None
+        if self.config.rllm.get("batch_store", {}).get("enable", False):
+            from rllm.utils.batch_store import BatchStore
+
+            batch_config = self.config.rllm.batch_store
+            self.batch_store = BatchStore(
+                db_path=batch_config.path,
+                tokenizer=self.tokenizer,
+                sample_rate=batch_config.get("sample_rate", 1.0),
+                random_seed=batch_config.get("random_seed", None),
+            )
+
     def init_workers(self):
         super().init_workers()
 
@@ -435,6 +448,15 @@ class AgentPPOTrainer(RayPPOTrainer):
                     if self.config.trainer.save_freq > 0 and self.global_steps % self.config.trainer.save_freq == 0:
                         with marked_timer("save_checkpoint", timing_raw):
                             self._save_checkpoint()
+
+                    # Log batch to store if enabled
+                    if self.batch_store is not None and batch is not None and len(batch) > 0:
+                        self.batch_store.log_batch(
+                            batch=batch,
+                            step=self.global_steps,
+                            epoch=epoch,
+                            mode="train",
+                        )
 
                 # collect metrics
                 metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic))
@@ -964,6 +986,9 @@ class AgentPPOTrainer(RayPPOTrainer):
         return batch
 
     def shutdown(self):
+        if hasattr(self, "batch_store") and self.batch_store is not None:
+            self.batch_store.close()
+            self.batch_store = None
         if hasattr(self, "agent_execution_engine") and self.agent_execution_engine is not None:
             self.agent_execution_engine.shutdown()
             self.agent_execution_engine = None

@@ -369,6 +369,21 @@ class AgentWorkflowPPOTrainer(RayPPOTrainer):
                         else:
                             batch.batch["token_level_rewards"] = batch.batch["token_level_scores"]
 
+                        # Early filtering of invalid samples before advantage computation.
+                        # When enabled, invalid samples (timeout, error, length exceeded) are excluded
+                        # from GRPO normalization. This prevents bias when rewards can be positive/negative:
+                        # invalid samples with 0 reward would otherwise shift the mean incorrectly.
+                        filter_before_advantage = self.config.rllm.compact_filtering.get("filter_before_advantage", False)
+                        if filter_before_advantage and self.config.rllm.compact_filtering.enable:
+                            is_valid = batch.non_tensor_batch["is_valid"]
+                            total_samples = len(is_valid)
+                            valid_idxs = np.where(is_valid == True)[0]
+                            invalid_count = total_samples - len(valid_idxs)
+                            if invalid_count > 0:
+                                batch = batch.select_idxs(valid_idxs)
+                                metrics["training/early_filtered_invalid_count"] = invalid_count
+                                metrics["training/early_filtered_invalid_ratio"] = invalid_count / total_samples
+
                         if self.config.rllm.stepwise_advantage.enable and self.config.rllm.stepwise_advantage.mode == "broadcast":
                             is_last_step = batch.non_tensor_batch["is_last_step"]
                             last_step_indices = np.where(is_last_step == True)[0]
@@ -396,9 +411,12 @@ class AgentWorkflowPPOTrainer(RayPPOTrainer):
                             batch = DataProto.concat([batch, non_last_step_batch])
 
                     # remove invalid items filtered out due to compact filtering
-                    is_valid = batch.non_tensor_batch["is_valid"]
-                    valid_idxs = np.where(is_valid == True)[0]
-                    batch = batch.select_idxs(valid_idxs)
+                    # Skip if early filtering was already applied (filter_before_advantage=True)
+                    filter_before_advantage = self.config.rllm.compact_filtering.get("filter_before_advantage", False)
+                    if not filter_before_advantage:
+                        is_valid = batch.non_tensor_batch["is_valid"]
+                        valid_idxs = np.where(is_valid == True)[0]
+                        batch = batch.select_idxs(valid_idxs)
 
                     # for backward compatibility
                     if self.config.rllm.mask_truncated_samples:

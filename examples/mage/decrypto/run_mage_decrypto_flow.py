@@ -174,7 +174,7 @@ def main(
         workflow_cls=DecryptoMageWorkflow,
         workflow_args={
             "max_turns": max_turns,
-            "interceptor_rollout_engine": interceptor_engine,
+            "agent_rollout_engines": {"interceptor": interceptor_engine} if interceptor_engine else {},
             "trace_db_path": trace_db_path,
         },
         rollout_engine=encoder_decoder_engine,

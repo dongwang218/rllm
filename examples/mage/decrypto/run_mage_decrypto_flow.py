@@ -8,10 +8,10 @@ inference infrastructure. Decrypto is a 3-agent game where:
 
 The encoder and decoder share the same reward, while the interceptor has opposite reward.
 
-This script supports using separate models for the encoder/decoder team and the
-interceptor, which is useful for:
+This script supports using separate models for encoder, decoder, and interceptor,
+which is useful for:
 - Evaluating trained models against a fixed opponent
-- Using different model sizes or configurations for each team
+- Using different model sizes or configurations for each agent
 - Self-play with different checkpoints
 """
 
@@ -124,60 +124,105 @@ def evaluate_results(results):
 
 
 def main(
-    output_dir: str,
-    # Model configuration for encoder/decoder team
-    encoder_decoder_model: str = "/datasets/pretrained-llms/Qwen3-4B-Instruct-2507",
-    encoder_decoder_base_url: str = "http://h100-000-169:55153/4B/v1",
-    # Model configuration for interceptor (can be different model/endpoint)
-    # Set to None to use the same model as encoder/decoder
-    interceptor_model: str = "/datasets/pretrained-llms/Llama-3.1-8B-Instruct",  # Can be different
-    interceptor_base_url: str = "http://h100-246-049:58821/8B/v1",  # Can be different endpoint
-    use_separate_interceptor_engine: bool = False,  # Set to False to use same engine for all agents
+    # Model configuration for encoder
+    encoder_model: str = "/datasets/pretrained-llms/Qwen3-4B-Instruct-2507",
+    encoder_base_url: str = "http://localhost:8000/v1",
+    # Model configuration for decoder (defaults to encoder if not specified)
+    decoder_model: str | None = None,
+    decoder_base_url: str | None = None,
+    # Model configuration for interceptor
+    interceptor_model: str | None = None,
+    interceptor_base_url: str | None = None,
     trace_db_path: str | None = None,  # Optional path to SQLite database for storing traces
 ):
+    """Run Decrypto evaluation with separate models for each agent.
+
+    Args:
+        output_dir: Directory to save results.
+        encoder_model: Model path for encoder.
+        encoder_base_url: API endpoint for encoder.
+        decoder_model: Model path for decoder (defaults to encoder_model if None).
+        decoder_base_url: API endpoint for decoder (defaults to encoder_base_url if None).
+        interceptor_model: Model path for interceptor (defaults to encoder_model if None).
+        interceptor_base_url: API endpoint for interceptor (defaults to encoder_base_url if None).
+        trace_db_path: Optional path to SQLite database for storing traces.
+    """
     os.environ["TOKENIZERS_PARALLELISM"] = "true"
+
+    # Default decoder to encoder if not specified
+    if decoder_model is None:
+        decoder_model = encoder_model
+    if decoder_base_url is None:
+        decoder_base_url = encoder_base_url
+
+    # Default interceptor to encoder if not specified
+    if interceptor_model is None:
+        interceptor_model = encoder_model
+    if interceptor_base_url is None:
+        interceptor_base_url = encoder_base_url
 
     # Configuration
     n_parallel_tasks = 256
     max_turns = 5  # Maximum number of turns in the game
-    
-    # Create encoder/decoder rollout engine
-    encoder_decoder_tokenizer = AutoTokenizer.from_pretrained(encoder_decoder_model)
-    encoder_decoder_engine = OpenAIEngine(
-        model=encoder_decoder_model,
-        tokenizer=encoder_decoder_tokenizer,
-        max_prompt_length=10240,
-        max_response_length=2048,
-        base_url=encoder_decoder_base_url,
+    max_response_length = 8192
+    max_prompt_length = 16400
+    # Create encoder rollout engine
+    encoder_tokenizer = AutoTokenizer.from_pretrained(encoder_model)
+    encoder_engine = OpenAIEngine(
+        model=encoder_model,
+        tokenizer=encoder_tokenizer,
+        max_prompt_length=max_prompt_length,
+        max_response_length=max_response_length,
+        base_url=encoder_base_url,
         api_key="None",
         sampling_params={"temperature": 0.6, "top_p": 0.95},
     )
 
-    # Create interceptor rollout engine (optional - can use different model/config)
+    # Create decoder rollout engine (may be same as encoder)
+    decoder_engine = None
+    if decoder_model != encoder_model or decoder_base_url != encoder_base_url:
+        decoder_tokenizer = AutoTokenizer.from_pretrained(decoder_model)
+        decoder_engine = OpenAIEngine(
+            model=decoder_model,
+            tokenizer=decoder_tokenizer,
+            max_prompt_length=max_prompt_length,
+            max_response_length=max_response_length,
+            base_url=decoder_base_url,
+            api_key="None",
+            sampling_params={"temperature": 0.6, "top_p": 0.95},
+        )
+        print(f"Using separate decoder engine: {decoder_model} @ {decoder_base_url}")
+
+    # Create interceptor rollout engine (may be same as encoder)
     interceptor_engine = None
-    if use_separate_interceptor_engine:
+    if interceptor_model != encoder_model or interceptor_base_url != encoder_base_url:
         interceptor_tokenizer = AutoTokenizer.from_pretrained(interceptor_model)
         interceptor_engine = OpenAIEngine(
             model=interceptor_model,
             tokenizer=interceptor_tokenizer,
-            max_prompt_length=10000,
-            max_response_length=2000,
+            max_prompt_length=max_prompt_length,
+            max_response_length=max_response_length,
             base_url=interceptor_base_url,
             api_key="None",
             sampling_params={"temperature": 0.6, "top_p": 0.95},
         )
         print(f"Using separate interceptor engine: {interceptor_model} @ {interceptor_base_url}")
-    else:
-        print("Using same engine for all agents")
+
+    # Build agent_rollout_engines dict for agents with separate engines
+    agent_rollout_engines = {}
+    if decoder_engine:
+        agent_rollout_engines["decoder"] = decoder_engine
+    if interceptor_engine:
+        agent_rollout_engines["interceptor"] = interceptor_engine
 
     engine = AgentWorkflowEngine(
         workflow_cls=DecryptoMageWorkflow,
         workflow_args={
             "max_turns": max_turns,
-            "agent_rollout_engines": {"interceptor": interceptor_engine} if interceptor_engine else {},
+            "agent_rollout_engines": agent_rollout_engines,
             "trace_db_path": trace_db_path,
         },
-        rollout_engine=encoder_decoder_engine,
+        rollout_engine=encoder_engine,  # Default engine (used for encoder, and others if not specified)
         config=None,
         n_parallel_tasks=n_parallel_tasks,
         retry_limit=1,
@@ -186,9 +231,9 @@ def main(
     # Load decrypto tasks
     tasks = load_data(n=1)
     print(f"Loaded {len(tasks)} decrypto tasks")
-    print(f"Encoder/Decoder model: {encoder_decoder_model}")
-    if interceptor_engine:
-        print(f"Interceptor model: {interceptor_model}")
+    print(f"Encoder model: {encoder_model} @ {encoder_base_url}")
+    print(f"Decoder model: {decoder_model} @ {decoder_base_url}")
+    print(f"Interceptor model: {interceptor_model} @ {interceptor_base_url}")
     if trace_db_path:
         print(f"Trace DB path: {trace_db_path}")
 
@@ -199,12 +244,10 @@ def main(
     metrics = evaluate_results(results)
 
     # Save results
-    output_dir = os.path.join(output_dir, "logs")
-    os.makedirs(output_dir, exist_ok=True)
-    with open(os.path.join(output_dir, "decrypto_results.json"), "w") as f:
+    with open("decrypto_results.json", "w") as f:
         json.dump([episode.to_dict() for episode in results], f, indent=4)
 
-    print("\nResults saved to logs/decrypto_results.json")
+    print("\nResults saved to decrypto_results.json")
 
 if __name__ == "__main__":
     fire.Fire(main)

@@ -763,20 +763,6 @@ class DecryptoMageWorkflow(MageWorkflow):
                 "interceptor": 0.0,
             }
 
-    def _build_trajectories_from_rounds(
-        self, rounds: list, agent_traces: dict, task: dict
-    ) -> dict[str, Trajectory]:
-        """Override to exclude non-trained agents from training trajectories."""
-        # Build all trajectories using parent method
-        trajectories = super()._build_trajectories_from_rounds(rounds, agent_traces, task)
-
-        # Remove trajectories for agents not being trained
-        agents_to_remove = [name for name in trajectories if name not in self.train_agents]
-        for agent_name in agents_to_remove:
-            del trajectories[agent_name]
-
-        return trajectories
-
     def _convert_mage_result_to_episode(self, mage_result: dict, task: dict, uid: str) -> Episode:
         """Override to set is_correct based on which agents are being trained.
 
@@ -802,14 +788,44 @@ class DecryptoMageWorkflow(MageWorkflow):
 
         return episode
 
-    def _build_partial_trajectories_from_clients(self, task: dict) -> list[Trajectory]:
-        """Override to exclude non-trained agents from partial trajectories.
+    def _filter_episode_for_training(self, episode: Episode) -> Episode:
+        """Filter episode to only include trained agents' trajectories.
 
-        This ensures that when a TerminationEvent is raised (e.g., MAX_RESPONSE_LENGTH_EXCEEDED),
-        only trajectories for trained agents are included in training.
+        Creates a shallow copy of the episode with a new trajectories list
+        to avoid modifying the original (which may be referenced by async DB store).
+
+        Args:
+            episode: Episode with all agents' trajectories.
+
+        Returns:
+            Episode with only trained agents' trajectories.
         """
-        # Get all partial trajectories from parent
-        all_trajectories = super()._build_partial_trajectories_from_clients(task)
+        # Create new list with only trained agents (shallow copy of trajectory objects is fine)
+        filtered_trajectories = [traj for traj in episode.trajectories if traj.name in self.train_agents]
 
-        # Filter to only include trained agents
-        return [traj for traj in all_trajectories if traj.name in self.train_agents]
+        # Create new episode with filtered trajectories
+        filtered_episode = Episode(
+            id=episode.id,
+            task=episode.task,
+            trajectories=filtered_trajectories,
+            termination_reason=episode.termination_reason,
+            metrics=episode.metrics,
+        )
+        filtered_episode.is_correct = episode.is_correct
+        return filtered_episode
+
+    async def run(self, task: dict, uid: str, **kwargs) -> Episode | None:
+        """Execute the mage game and filter trajectories for training.
+
+        Stores ALL agents' trajectories to DB for debugging, then filters
+        to only trained agents before returning to trainer.
+        """
+        # Run parent to get episode with ALL agents
+        episode = await super().run(task, uid, **kwargs)
+
+        if episode is None:
+            return None
+
+        # Episode is already stored to DB (by parent) with ALL agents
+        # Now filter to only trained agents for training
+        return self._filter_episode_for_training(episode)
